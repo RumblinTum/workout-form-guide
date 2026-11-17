@@ -380,18 +380,35 @@ const ANIM = {
 /* ============ STORAGE ============ */
 const store = {
   get(k){ try{ const v = localStorage.getItem(k); return v==null?null:JSON.parse(v); }catch(e){ return null; } },
-  set(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} },
+  set(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); return true; }catch(e){ saveWarn(); return false; } },
   del(k){ try{ localStorage.removeItem(k); }catch(e){} }
 };
+/* a failed write (private tab, storage full or blocked) must never be silent */
+function saveWarn(){
+  try{
+    if(document.getElementById("saveWarn")) return;
+    const el=document.createElement("div"); el.id="saveWarn"; el.setAttribute("role","alert");
+    el.style.cssText="position:fixed;top:calc(8px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:10000;background:#b91c1c;color:#fff;font-weight:600;font-size:14px;line-height:1.35;padding:10px 12px;border-radius:10px;width:max-content;max-width:92vw;text-align:center";
+    const t=document.createElement("span"); t.textContent="Couldn't save on this device (private tab, or storage is full or blocked). New changes may be lost. ";
+    const b=document.createElement("button"); b.type="button"; b.textContent="Dismiss";
+    b.style.cssText="background:none;border:0;color:#fff;text-decoration:underline;font:inherit;padding:4px";
+    b.onclick=()=>el.remove();
+    el.appendChild(t); el.appendChild(b); document.body.appendChild(el);
+  }catch(e){}
+}
+const has=(o,k)=>typeof k==="string"&&Object.prototype.hasOwnProperty.call(o,k);
 const pad = n => String(n).padStart(2,"0");
 function today(){ const d=new Date(); return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate()); }
 function dayDiff(a,b){ const p=s=>{const [y,m,d]=s.split("-").map(Number);return Date.UTC(y,m-1,d);}; return Math.round((p(b)-p(a))/864e5); }
+/* last finished workout, validated: stored values are never trusted when rendered */
+function lastDone(){ const l=store.get("wfg:last"); if(!l||typeof l!=="object"||!has(PLANS.home,l.day)) return null;
+  return {day:l.day, mode:has(MODES,l.mode)?l.mode:null, done:Math.round(num0(l.done)), total:Math.round(num0(l.total))}; }
 /* rotation A→B→C is shared by Home and Gym */
-function nextDay(){ const last=store.get("wfg:last"); return last ? ({A:"B",B:"C",C:"A"})[last.day]||"A" : "A"; }
+function nextDay(){ const last=lastDone(); return last ? ({A:"B",B:"C",C:"A"})[last.day]||"A" : "A"; }
 const dayLabel=d=>({A:"1",B:"2",C:"3"})[d]||d;   /* display only; keys stay A/B/C */
 function rampActive(){ const f=store.get("wfg:firstStart"); return !f || dayDiff(f,today()) < RAMP_DAYS; }
 const itemsOf = s => PLANS[s.mode][s.day];
-const lastMode = () => { const m=store.get("wfg:mode"); return MODES[m]?m:null; };
+const lastMode = () => { const m=store.get("wfg:mode"); return has(MODES,m)?m:null; };
 /* per-exercise rest (default from the plan; −15/+15 remembered per mode + exercise) */
 function restFor(mode,it){ const m=store.get("wfg:restx")||{}, v=m[mode+":"+it.id]; return (typeof v==="number"&&v>=15&&v<=600)?v:it.rest; }
 function setRestFor(mode,id,v){ const m=store.get("wfg:restx")||{}; m[mode+":"+id]=v; store.set("wfg:restx",m); }
@@ -407,22 +424,78 @@ function migrate(s){
   s.sets=items.map(it=>{ const oi=old.indexOf(it.id), prev=(oi>=0&&s.sets[oi])||[], n=s.ramp?Math.min(RAMP_SETS,it.sets):it.sets;
     return Array.from({length:n},(_,j)=>prev[j]?{d:!!prev[j].d,r:prev[j].r||""}:{d:false,r:""}); });
   const ni=items.findIndex(it=>it.id===curId); s.idx=ni>=0?ni:0;
-  s.mode="home"; delete s.rest; s.migrated=1; save(s); return s;
+  s.mode="home"; delete s.rest; delete s.ids; s.migrated=1; save(s); return s;
 }
 if(store.get("wfg:rest")!=null) store.del("wfg:rest");   // old single rest setting (now per exercise)
-function current(){ const k=store.get("wfg:current"); if(!k) return null; const s=store.get(k); return s && !s.completed && s.day ? migrate(s) : null; }
-function save(s){ store.set(s.key, s); }
+const isSessionKey=k=>typeof k==="string"&&k.indexOf("wfg:session:")===0;
+function cleanReps(v){ if(v==null||v==="") return ""; const n=parseFloat(v); return isFinite(n)&&n>=0?String(Math.min(999,Math.round(n))):""; }
+/* The ONE gate for session data, whether read from storage or from an imported backup: every value that is
+   later rendered or used as an index is forced to a known shape. Returns null when it is not a session.
+   Never deletes anything from storage; set positions are kept so they stay aligned with the exercise ids. */
+function sanitizeSession(s,key){
+  if(!s||typeof s!=="object"||Array.isArray(s)||!has(PLANS.home,s.day)||!Array.isArray(s.sets)) return null;
+  if(typeof key==="string") s.key=key;             // always saved back to where it was read from
+  if(typeof s.key!=="string") return null;
+  if(!has(PLANS,s.mode)) delete s.mode;            // no/unknown mode = a session from before Home/Gym
+  s.date=parseDay(s.date)?s.date:"";
+  s.idx=Number.isInteger(s.idx)&&s.idx>=0?s.idx:0;
+  s.ramp=!!s.ramp; if("completed" in s) s.completed=!!s.completed;
+  ["startedAt","completedAt"].forEach(f=>{ if(f in s&&!(typeof s[f]==="number"&&isFinite(s[f]))) delete s[f]; });
+  s.sets=s.sets.map(a=>(Array.isArray(a)?a:[]).map(x=>{ const o={d:!!(x&&x.d), r:cleanReps(x&&x.r)}; if(x&&x.w!=null&&typeof x.w!=="object"){ const w=cleanWt(x.w); if(w) o.w=w; } return o; }));
+  if("ids" in s){ if(Array.isArray(s.ids)&&s.ids.length===s.sets.length) s.ids=s.ids.map(id=>typeof id==="string"?id.slice(0,64):""); else delete s.ids; }
+  if("rest" in s){
+    const r=s.rest, tg=r&&r.tg, num=v=>typeof v==="number"&&isFinite(v);
+    if(r&&typeof r==="object"&&num(r.end)&&num(r.total)&&r.total>0&&tg&&typeof tg==="object"&&(tg.type==="done"||((tg.type==="set"||tg.type==="ex")&&Number.isInteger(tg.i)&&tg.i>=0&&tg.i<s.sets.length)))
+      s.rest={end:r.end,total:r.total,tg:{type:tg.type,i:tg.i,rest:!!tg.rest},label:String(r.label==null?"":r.label).slice(0,120),ex:typeof r.ex==="string"?r.ex.slice(0,64):"",base:num(r.base)?r.base:r.total};
+    else delete s.rest;
+  }
+  return s;
+}
+/* Sessions carry their own exercise ids (s.ids[i] names s.sets[i]) so a later plan edit cannot relabel history.
+   Sessions saved before that are stamped once from the plan order they were recorded against; if that order
+   can't be trusted (lengths differ) they are left as they are and read through the old positional fallback. */
+function stampIds(s){
+  if(Array.isArray(s.ids)) return s;
+  const ids=sessionItemIds(s);
+  if(ids.length&&ids.length===s.sets.length){ s.ids=ids.slice(); s.v=2; save(s); }
+  return s;
+}
+function loadSession(k){ const s=sanitizeSession(store.get(k),k); return s?stampIds(s):null; }
+const blankSets=(it,ramp)=>Array.from({length: ramp?Math.min(RAMP_SETS,it.sets):it.sets},()=>({d:false,r:""}));
+/* in-progress session vs today's plan: re-align by id if the plan was edited mid-session. Nothing entered is
+   dropped: an exercise no longer in the plan keeps its sets at the end, where History still shows them. */
+function reconcile(s){
+  const items=PLANS[s.mode][s.day];
+  if(!Array.isArray(s.ids)){ let ch=0; while(s.sets.length<items.length){ s.sets.push(blankSets(items[s.sets.length],s.ramp)); ch=1; } if(ch){ stampIds(s); save(s); } }
+  else if(!(s.ids.length>=items.length&&items.every((it,i)=>it.id===s.ids[i]))){
+    const curId=s.ids[s.idx], used={}, ids=[], sets=[];
+    items.forEach(it=>{ const oi=s.ids.findIndex((id,j)=>id===it.id&&!used[j]); ids.push(it.id);
+      if(oi>=0){ used[oi]=1; sets.push(s.sets[oi]); } else sets.push(blankSets(it,s.ramp)); });
+    s.ids.forEach((id,j)=>{ if(!used[j]&&s.sets[j].some(x=>x.d||x.r||x.w)){ ids.push(id); sets.push(s.sets[j]); } });
+    const ni=items.findIndex(it=>it.id===curId);
+    s.ids=ids; s.sets=sets; s.idx=ni>=0?ni:0; delete s.rest; save(s);
+  }
+  if(s.idx>=items.length) s.idx=items.length-1;
+  return s;
+}
+function current(){ const k=store.get("wfg:current"); if(!k) return null; let s=loadSession(k); if(!s||s.completed) return null; s=migrate(s); return s?reconcile(stampIds(s)):null; }
+function save(s){ return store.set(s.key, s); }
 function startSession(mode){
   let s=current(); if(s) return s;
   if(!PLANS[mode]) return null;
   if(!store.get("wfg:firstStart")) store.set("wfg:firstStart", today());
   const day=nextDay(), date=today(), ramp=rampActive();
-  s={key:"wfg:session:"+mode+":"+day+":"+date, mode, day, date, ramp, idx:0, startedAt:Date.now(),
-     sets:PLANS[mode][day].map(it=>Array.from({length: ramp?Math.min(RAMP_SETS,it.sets):it.sets},()=>({d:false,r:""})))};
-  save(s); store.set("wfg:current", s.key); store.set("wfg:mode", mode); return s;
+  s={key:"wfg:session:"+mode+":"+day+":"+date, v:2, mode, day, date, ramp, idx:0, startedAt:Date.now(),
+     ids:PLANS[mode][day].map(it=>it.id),
+     sets:PLANS[mode][day].map(it=>blankSets(it,ramp))};
+  if(!save(s)) return null;                        // nothing was stored: the warning banner says why
+  store.set("wfg:current", s.key); store.set("wfg:mode", mode);
+  /* ask the browser not to evict this site's data (iOS Safari clears unvisited sites after 7 days) */
+  try{ const st=navigator.storage; if(st&&st.persist&&st.persisted) st.persisted().then(p=>p||st.persist()).catch(()=>{}); }catch(e){}
+  return s;
 }
 /* Counted sets: a superset round (a + b) counts as ONE set. */
-function counts(s){ let d=0,t=0; const items=itemsOf(s), sets=Array.isArray(s.sets)?s.sets:[];
+function counts(s,items){ let d=0,t=0; items=items||itemsOf(s); const sets=Array.isArray(s.sets)?s.sets:[];
   sets.forEach((a,i)=>{ const it=items[i]; if(!it||it.ss===2) return;
     (Array.isArray(a)?a:[]).forEach((x,j)=>{ if(!x||typeof x!=="object") return; t++;
       const p=Array.isArray(sets[i+1])?sets[i+1][j]:null;
@@ -441,11 +514,13 @@ function finish(s){
 }
 /* History: ids in session-array order; falls back to the old (pre-Home/Gym) exercise order */
 function sessionItemIds(s){
+  if(Array.isArray(s.ids)) return s.ids;
   if(s.mode&&PLANS[s.mode]&&PLANS[s.mode][s.day]) return PLANS[s.mode][s.day].map(it=>it.id);
   return LEGACY_IDS[s.day]||[];
 }
 function histCounts(s){
-  if(s.mode&&PLANS[s.mode]&&PLANS[s.mode][s.day]) return counts(s);
+  if(s.mode&&PLANS[s.mode]&&PLANS[s.mode][s.day]){ const plan=PLANS[s.mode][s.day];   /* superset pairing follows the saved ids, not today's order */
+    return counts(s, Array.isArray(s.ids)?s.ids.map(id=>plan.find(it=>it.id===id)||{id}):plan); }
   let d=0,t=0; (Array.isArray(s.sets)?s.sets:[]).forEach(a=>(Array.isArray(a)?a:[]).forEach(x=>{ if(!x||typeof x!=="object") return; t++; if(x.d) d++; })); return {d,t};
 }
 function finishedSessions(){
@@ -453,7 +528,7 @@ function finishedSessions(){
   try{
     for(let i=0;i<localStorage.length;i++){
       const k=localStorage.key(i);
-      if(typeof k==="string"&&k.indexOf("wfg:session:")===0){ const s=store.get(k); if(s&&s.completed) list.push(s); }
+      if(isSessionKey(k)){ const s=loadSession(k); if(s&&s.completed) list.push(s); }
     }
   }catch(e){}
   list.sort((a,b)=>(b.completedAt||Date.parse(b.date)||0)-(a.completedAt||Date.parse(a.date)||0));
@@ -777,7 +852,7 @@ requestAnimationFrame(loop);
 
 /* ============ VIEWS ============ */
 const app=$("app");
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function go(h){ if(location.hash===h) render(); else location.hash=h; }
 const FOOT='<p class="foot">General fitness information, not medical advice. Stop if anything hurts.</p>';
 
@@ -796,7 +871,7 @@ function wireModeStart(s){
   app.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{ if(current()) return; pickMode=b.dataset.mode; render(); });
   $("startBtn").onclick=()=>{ const cur=current();
     if(!cur&&!pickMode){ const h=$("pickHint"); if(h){ h.classList.remove("nudge"); void h.offsetWidth; h.classList.add("nudge"); } return; }
-    unlockAudio(); startSession(cur?cur.mode:pickMode); pickMode=null; go("#/go"); };
+    unlockAudio(); if(!startSession(cur?cur.mode:pickMode)) return; pickMode=null; go("#/go"); };
 }
 function viewHome(){
   const s=current(); const day=s?s.day:nextDay(); const mode=s?s.mode:pickMode;
@@ -831,7 +906,7 @@ function exBody(id,it,s,i,mode){
     const wts=ex.bw?null:arr.map(x=>{ if(x&&x.w) chain=String(x.w); return x&&x.w?String(x.w):chain; });
     if(!ex.bw) setsHtml+='<div class="wt">'+(ex.wLabel?'<span class="hint wtl">'+esc(ex.wLabel)+' (lb)</span>':'')+'<span class="hint" id="wtHint">'+(mem?'Last time: '+esc(mem)+' lb':(it&&it.start?'Suggested start: '+esc(it.start):''))+'</span></div>';
     setsHtml+='<div class="sets-head"><b>Sets</b><span id="setCount" class="muted">'+dn+'/'+arr.length+' sets</span></div><div class="sets">'+
-      arr.map((x,j)=>'<div class="set"><button class="box'+(x.d?' on':'')+(j===nu?' next':'')+(it.ss===1&&j===nu?' ssgo':'')+'" data-set="'+j+'" aria-pressed="'+x.d+'" aria-label="Set '+(j+1)+'"><span class="ck">'+(x.d?'✓':'')+'</span>'+(it.ss===1&&j===nu?'<span class="ssl">Done → '+esc(EX[items[i+1].id].name)+'</span>':'Set '+(j+1))+'</button>'+
+      arr.map((x,j)=>'<div class="set"><button class="box'+(x.d?' on':'')+(j===nu?' next':'')+(it.ss===1&&j===nu?' ssgo':'')+'" data-set="'+j+'" aria-pressed="'+(!!x.d)+'" aria-label="Set '+(j+1)+'"><span class="ck">'+(x.d?'✓':'')+'</span>'+(it.ss===1&&j===nu?'<span class="ssl">Done → '+esc(EX[items[i+1].id].name)+'</span>':'Set '+(j+1))+'</button>'+
         '<label class="fld"><span class="fldl">Reps</span><input type="number" inputmode="numeric" min="0" max="99" placeholder="reps" aria-label="Reps done set '+(j+1)+'" data-reps="'+j+'" value="'+esc(x.r)+'"></label>'+
         (ex.bw?'':'<label class="fld"'+(j?'':' for="wt"')+'><span class="fldl">Weight (lb)</span><input type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" maxlength="6" placeholder="lb" aria-label="Weight set '+(j+1)+' (lb)" data-wt="'+j+'"'+(j?'':' id="wt"')+' value="'+esc(wts[j])+'"></label>')+
         '</div>').join("")+'</div>'+
@@ -932,13 +1007,19 @@ function wireHold(rng){
 }
 
 function viewDone(){
-  const last=store.get("wfg:last");
+  const last=lastDone();
   if(!last){ go("#/"); return; }
-  app.innerHTML='<div class="wrap done"><div class="big">✅</div><h1 id="doneTitle">Day '+dayLabel(last.day)+' done — '+last.done+' of '+last.total+' sets</h1>'+
-    '<p class="muted">'+(MODES[last.mode]?MODES[last.mode]+' workout. ':'')+'Next time: Day '+dayLabel(nextDay())+'</p><div style="height:20px"></div>'+
+  app.innerHTML='<div class="wrap done"><div class="big">✅</div><h1 id="doneTitle">Day '+esc(dayLabel(last.day))+' done — '+last.done+' of '+last.total+' sets</h1>'+
+    '<p class="muted">'+(last.mode?esc(MODES[last.mode])+' workout. ':'')+'Next time: Day '+esc(dayLabel(nextDay()))+'</p><div style="height:20px"></div>'+
     '<button class="btn primary" id="homeBtn" style="width:100%;max-width:360px">Back to home</button>'+
+    (backupDue()?'<div class="card" id="backupNudge" style="max-width:360px;margin:24px auto 0;text-align:left"><p class="muted small" style="margin:0 0 6px">Your workouts are saved on this device only, and a phone can clear them. A backup file keeps them safe.</p>'+
+      '<button type="button" class="linkbtn" id="nudgeExport">Export a backup</button> · <button type="button" class="linkbtn" id="nudgeLater">Not now</button></div>':'')+
     '<p style="margin-top:28px"><a href="#/history" id="historyLink">History</a> · <a href="#/progress" id="progressLink">Progress</a> · <a href="#/about">About the plan</a></p>'+FOOT+'</div>';
   $("homeBtn").onclick=()=>go("#/");
+  if($("backupNudge")){
+    $("nudgeExport").onclick=()=>{ exportBackup(); $("backupNudge").remove(); };
+    $("nudgeLater").onclick=()=>{ store.set("wfg:backupSnooze",today()); $("backupNudge").remove(); };
+  }
 }
 
 function viewProgress(){
@@ -962,7 +1043,7 @@ function viewProgress(){
     sessions.slice().reverse().forEach(s=>{
       const ids=sessionItemIds(s);
       (Array.isArray(s.sets)?s.sets:[]).forEach((arr,idx)=>{
-        const id=ids[idx]; if(!id||!EX[id]) return;
+        const id=ids[idx]; if(!has(EX,id)) return;
         const done=(Array.isArray(arr)?arr:[]).filter(x=>x&&typeof x==="object"&&x.d); if(!done.length) return;
         let maxW=0; done.forEach(x=>{ const w=num0(x.w); if(w>maxW) maxW=w; });
         let bestR=0; done.forEach(x=>{ const w=num0(x.w), r=num0(x.r); if((maxW===0||w===maxW)&&r>bestR) bestR=r; });
@@ -1000,7 +1081,7 @@ function viewHistory(){
     body=sessions.map(s=>{
       const ids=sessionItemIds(s), c=histCounts(s), modeLabel=MODES[s.mode]||"Home";
       const rows=(Array.isArray(s.sets)?s.sets:[]).map((arr,idx)=>{
-        const id=ids[idx]; if(!id||!EX[id]) return "";
+        const id=ids[idx]; if(!has(EX,id)) return "";
         const done=(Array.isArray(arr)?arr:[]).filter(x=>x&&typeof x==="object"&&x.d);
         if(!done.length) return '<li class="muted">'+esc(EX[id].name)+' — skipped</li>';
         return '<li>'+esc(EX[id].name)+': '+histSets(done)+'</li>';
@@ -1026,9 +1107,17 @@ function collectBackup(){
   try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) data[k]=localStorage.getItem(k); } }catch(e){}
   return {app:"workout-form-guide",version:BACKUP_PREFIX,exportedAt:today(),data};
 }
+/* gentle reminder on the Done screen: 2+ finished workouts and no export (or "Not now") in the last BACKUP_DAYS */
+const BACKUP_DAYS=14;
+function backupDue(){
+  const seen=[store.get("wfg:lastExport"),store.get("wfg:backupSnooze")].filter(v=>parseDay(v)).sort().pop();
+  if(seen&&dayDiff(seen,today())<BACKUP_DAYS) return false;
+  return finishedSessions().length>=2;
+}
 function exportBackup(){
   try{
     const obj=collectBackup(), name="workout-backup-"+obj.exportedAt+".json";
+    store.set("wfg:lastExport",obj.exportedAt);
     const blob=new Blob([JSON.stringify(obj)],{type:"application/json"});
     const go=()=>{ try{ const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name; a.click(); setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },2000); }catch(e){} };
     if(navigator.share&&navigator.canShare){
@@ -1047,6 +1136,9 @@ function importBackup(text){
   }
   const keys=Object.keys(obj.data);
   if(!keys.every(k=>isAppKey(k)&&typeof obj.data[k]==="string")){ alert("That backup doesn't match this app."); return; }
+  /* every value must be JSON (the app only ever stores JSON); sessions go through the same gate as stored ones */
+  try{ keys.forEach(k=>{ const v=JSON.parse(obj.data[k]); if(isSessionKey(k)){ const s=sanitizeSession(v,k); if(s) obj.data[k]=JSON.stringify(s); } }); }
+  catch(e){ alert("That backup doesn't match this app."); return; }
   if(!confirm("Replace all saved data on this device with this backup?")) return;
   try{
     const old=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) old.push(k); }
@@ -1075,12 +1167,12 @@ function viewExercise(ref){
   let id=ref, it=null, mode="home"; const m=ref.match(/^(home|gym)\/([ABC])\/(\d+)$/);
   if(m&&PLANS[m[1]][m[2]][+m[3]]){ mode=m[1]; it=PLANS[mode][m[2]][+m[3]]; id=it.id; }
   else { outer: for(const md in PLANS) for(const d in PLANS[md]){ const f=PLANS[md][d].find(x=>x.id===id); if(f){ it=f; mode=md; break outer; } } }
-  if(!EX[id]){ go("#/about"); return; }
+  if(!has(EX,id)){ go("#/about"); return; }
   app.innerHTML='<div class="ex"><p><a href="#/about">← About the plan</a></p>'+exBody(id,it?{...it,ss:0,tag:""}:null,null,0,mode)+FOOT+'</div>';
   mountFigure($("anim"),id);
 }
 
-function render(){
+function renderView(){
   const h=location.hash||"#/";
   if(h!=="#/go") hideRest();
   stopHold();
@@ -1089,11 +1181,29 @@ function render(){
   else if(h==="#/about") viewAbout();
   else if(h==="#/history") viewHistory();
   else if(h==="#/progress") viewProgress();
-  else if(h.startsWith("#/ex/")) viewExercise(decodeURIComponent(h.slice(5)));
+  else if(h.startsWith("#/ex/")){ let ref=""; try{ ref=decodeURIComponent(h.slice(5)); }catch(e){} viewExercise(ref); }
   else { animState=null; viewHome(); }
   if(!h.startsWith("#/go")&&!h.startsWith("#/ex")) animState=animState&&animState.svg.isConnected?animState:null;
 }
+/* Error boundary: a bad stored value or link shows a way out instead of a blank page. Nothing is deleted
+   here: "Reset" only forgets which workout is in progress; its sets stay in storage and in a backup. */
+function renderError(err){
+  try{ hideRest(); stopHold(); animState=null; }catch(e){}
+  try{ console.error(err); }catch(e){}
+  app.innerHTML='<div class="wrap" id="renderError" role="alert"><h1>Something went wrong</h1>'+
+    '<p class="muted">This screen couldn\'t be shown. Your saved workouts have not been deleted.</p>'+
+    '<p><button type="button" class="btn primary" id="errHome">Go home</button></p>'+
+    '<p><button type="button" class="linkbtn" id="errExport">Export my data</button></p>'+
+    '<p><button type="button" class="linkbtn" id="errReset">Reset in-progress workout</button></p>'+
+    '<p class="muted small">'+esc(String(err&&err.message||err).slice(0,200))+'</p></div>';
+  const home=()=>{ if((location.hash||"#/")==="#/") location.reload(); else location.hash="#/"; };
+  $("errHome").onclick=home;
+  $("errExport").onclick=()=>exportBackup();
+  $("errReset").onclick=()=>{ if(confirm("Leave the workout in progress? Your saved data is kept.")){ store.del("wfg:current"); home(); } };
+}
+function render(){ try{ renderView(); }catch(e){ renderError(e); } }
 window.addEventListener("hashchange",()=>{ render(); window.scrollTo(0,0); });
+try{ finishedSessions(); }catch(e){}   // one-time on load: stamp exercise ids into sessions saved before ids existed
 render();
 
 </script>
