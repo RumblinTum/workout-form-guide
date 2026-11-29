@@ -80,6 +80,9 @@ li{margin:4px 0}
 .wt:not(:has(.hint:not(:empty))){margin:0}
 h2.sec{font-size:22px;margin:22px 0 2px}
 .linkbtn{background:none;border:0;color:var(--accent);text-decoration:underline;padding:8px}
+.syncbox{border-top:1px solid var(--line);margin-top:12px;padding-top:4px}
+.syncrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.syncrow input{flex:1;min-width:0;height:44px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:16px;padding:0 12px}
 .foot{font-size:13px;color:var(--muted);text-align:center;margin-top:10px}
 
 /* Top bar */
@@ -195,6 +198,18 @@ h2.sec{font-size:22px;margin:22px 0 2px}
 
 <script>
 "use strict";
+/* ============ SYNC CONFIG (optional; see supabase/README.md) ============
+   Cross-device sync is OFF until BOTH values below are replaced with your
+   Supabase project's "Project URL" and "anon public" key (Settings → API).
+   Only ever paste the anon/public key here — NEVER the service_role key.
+   With the placeholders left in, the app makes no network calls and never
+   loads supabase-js: it behaves exactly as before. */
+const SUPABASE_URL = "";
+const SUPABASE_ANON_KEY = "";
+const SUPABASE_JS = "";
+const SYNC_ENABLED = false;   /* demo build: sync forced off by build_demo.py (no network, no supabase-js) */
+/* ============ end SYNC CONFIG ============ */
+const SY={meta:null,sb:null,ready:null,user:null,authKnown:false,joining:null,busy:null,want:0,timer:0,retry:0,fails:0,state:"",step:"email",email:"",msg:""};   /* sync runtime state (inert when sync is off) */
 /* ============ PLAN DATA (edit here) ============ */
 /* bw: no weight field; wLabel: custom weight label */
 const EX = {
@@ -405,8 +420,8 @@ const DEMO_PREFIX="wfg-demo-";
 const okKey=k=>typeof k==="string"&&k.indexOf(DEMO_PREFIX)===0;   // the demo never touches the real app's keys
 const store = {
   get(k){ if(!okKey(k)) return null; try{ const v = localStorage.getItem(k); return v==null?null:JSON.parse(v); }catch(e){ return null; } },
-  set(k,v){ if(!okKey(k)) return false; try{ localStorage.setItem(k, JSON.stringify(v)); return true; }catch(e){ saveWarn(); return false; } },
-  del(k){ if(!okKey(k)) return; try{ localStorage.removeItem(k); }catch(e){} }
+  set(k,v){ if(!okKey(k)) return false; try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){ saveWarn(); return false; } if(SYNC_ENABLED) syncTouch(k); return true; },
+  del(k){ if(!okKey(k)) return; try{ localStorage.removeItem(k); }catch(e){} if(SYNC_ENABLED) syncTouch(k); }
 };
 /* a failed write (private tab, storage full or blocked) must never be silent */
 function saveWarn(){
@@ -531,7 +546,9 @@ function finish(s){
   cancelRest(false);
   const c=counts(s); s.completed=true; s.completedAt=Date.now(); save(s);
   store.set("wfg-demo-last",{day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t});
-  const h=store.get("wfg-demo-history")||[]; h.push({day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t}); store.set("wfg-demo-history",h.slice(-200));
+  const h=store.get("wfg-demo-history")||[], he={day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t};
+  if(SYNC_ENABLED) he.id=syncNewId();   /* stable id so history can be merged across devices by union */
+  h.push(he); store.set("wfg-demo-history",h.slice(-200));
   store.del("wfg-demo-current"); store.del("wfg-demo-pick"); pickMode=null;
   go("#/done");
 }
@@ -1152,9 +1169,357 @@ function importBackup(text){
     keys.forEach(k=>localStorage.setItem(k,obj.data[k]));
     old.forEach(k=>{ if(!(k in obj.data)) localStorage.removeItem(k); });
   }catch(e){ alert("Couldn't import that backup."); return; }
+  if(SYNC_ENABLED) keys.concat(old).forEach(k=>syncTouch(k));   /* restored data syncs up like any local change */
   render();
 }
 window.__exportBackup=collectBackup;
+
+/* ============ SYNC (Supabase mirror; every entry point is a no-op unless SYNC_ENABLED) ============
+   localStorage stays the source of truth the UI reads synchronously. Writes land in localStorage first
+   (store.set/del), then syncTouch() records a per-key write time + "dirty" flag in SYNC_META and
+   schedules a debounced fire-and-forget push. Pull+merge runs on load (when signed in), on sign-in,
+   on `online` and when the tab becomes visible. kv rows: last-writer-wins by write time; history:
+   union by id, never deleted. Failures are swallowed and retried; dirty flags survive reloads. */
+const SYNC_META="wfgsync:meta";   /* outside the app-key prefix: never exported, imported or synced itself */
+const SYNC_HIST="wfg-demo-history";
+const SYNC_TOKEN_KEY="sb-"+(SUPABASE_URL.replace(/^https:\/\//,"").split(".")[0]||"x")+"-auth-token";
+const SYNC_ID_RE=/^[A-Za-z0-9_-]{1,64}$/;
+function syncIsKey(k){ return typeof k==="string"&&k.indexOf("wfg-demo-")===0&&k.length<=200; }
+function syncObj(v){ return !!v&&typeof v==="object"&&!Array.isArray(v); }
+function syncMeta(){
+  if(!SY.meta){ let m=null; try{ m=JSON.parse(localStorage.getItem(SYNC_META)); }catch(e){}
+    if(!syncObj(m)) m={};
+    ["ts","dirty","hsync"].forEach(f=>{ if(!syncObj(m[f])) m[f]={}; });
+    SY.meta=m; }
+  return SY.meta;
+}
+function syncSaveMeta(){ if(!SYNC_ENABLED) return; try{ localStorage.setItem(SYNC_META,JSON.stringify(syncMeta())); }catch(e){} }
+function syncNewId(){
+  try{ if(crypto.randomUUID) return crypto.randomUUID(); }catch(e){}
+  let b=[]; try{ b=Array.from(crypto.getRandomValues(new Uint8Array(16))); }catch(e){ for(let i=0;i<16;i++) b.push(Math.floor(Math.random()*256)); }
+  return b.map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+function syncHash(s,h){ for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,0x01000193)>>>0; } return h.toString(36); }
+/* local write hook (called from store.set/del when SYNC_ENABLED) */
+function syncTouch(k){
+  if(!SYNC_ENABLED||!syncIsKey(k)) return;
+  const m=syncMeta();
+  if(k===SYNC_HIST) syncHistIds();
+  else { m.ts[k]=Math.max(Date.now(),(m.ts[k]||0)+1); m.dirty[k]=1; }
+  syncSaveMeta(); syncSchedule();
+}
+/* Give every history entry a stable id. Entries written before sync existed get a deterministic id
+   (content hash + occurrence #), so the same old entry on two devices / in a restored backup dedupes. */
+function syncHistIds(){
+  let h=null; try{ h=JSON.parse(localStorage.getItem(SYNC_HIST)); }catch(e){}
+  if(!Array.isArray(h)) return [];
+  let changed=false; const seen={};
+  h.forEach(e=>{ if(!syncObj(e)||(typeof e.id==="string"&&SYNC_ID_RE.test(e.id))) return;
+    const body=JSON.stringify([e.day,e.mode,e.date,e.done,e.total]); seen[body]=(seen[body]||0)+1;
+    e.id="h-"+syncHash(body,0x811c9dc5)+syncHash(body,0x01234567)+"-"+seen[body]; changed=true; });
+  if(changed){ try{ localStorage.setItem(SYNC_HIST,JSON.stringify(h)); }catch(e){} }
+  return h;
+}
+function syncLocalKeys(){ const ks=[]; try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(syncIsKey(k)) ks.push(k); } }catch(e){} return ks; }
+function syncPendingCount(){
+  if(!SYNC_ENABLED) return 0;
+  const m=syncMeta(); let n=Object.keys(m.dirty).length;
+  syncHistIds().forEach(e=>{ if(syncObj(e)&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]) n++; });
+  return n;
+}
+/* ---- validation of pulled data: only well-formed values for keys this app understands ---- */
+function syncOkSession(k,v){
+  if(!syncObj(v)||v.key!==k||!/^[ABC]$/.test(v.day)||!Array.isArray(v.sets)||v.sets.length>40) return false;
+  if(v.mode!==undefined&&!(typeof v.mode==="string"&&MODES[v.mode]&&PLANS[v.mode])) return false;
+  if(v.date!==undefined&&typeof v.date!=="string") return false;
+  const okSet=x=>syncObj(x)&&(x.d===undefined||typeof x.d==="boolean")&&(x.r===undefined||typeof x.r==="string")&&(x.w===undefined||typeof x.w==="string");
+  if(!v.sets.every(a=>Array.isArray(a)&&a.length<=30&&a.every(okSet))) return false;
+  if(!v.completed&&v.mode){
+    if(v.sets.length!==PLANS[v.mode][v.day].length) return false;
+    if(v.idx!==undefined&&!(Number.isInteger(v.idx)&&v.idx>=0&&v.idx<v.sets.length)) return false;
+  }
+  return true;
+}
+function syncValid(k,raw){
+  if(typeof raw!=="string"||raw.length>200000) return false;
+  let v; try{ v=JSON.parse(raw); }catch(e){ return false; }
+  if(k==="wfg-demo-current") return typeof v==="string"&&v.indexOf("wfg-demo-session:")===0;
+  if(k==="wfg-demo-mode") return typeof v==="string"&&!!MODES[v];
+  if(k==="wfg-demo-firstStart") return typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v);
+  if(k==="wfg-demo-last") return syncObj(v)&&/^[ABC]$/.test(v.day)&&typeof v.mode==="string"&&typeof v.date==="string"&&typeof v.done==="number"&&isFinite(v.done)&&typeof v.total==="number"&&isFinite(v.total);
+  if(k==="wfg-demo-restx") return syncObj(v)&&Object.keys(v).every(x=>typeof v[x]==="number"&&isFinite(v[x]));
+  if(k.indexOf("wfg-demo-w:")===0) return syncObj(v)&&Object.keys(v).every(x=>(typeof v[x]==="string"&&v[x].length<=12)||(typeof v[x]==="number"&&isFinite(v[x])));
+  if(k.indexOf("wfg-demo-session:")===0) return syncOkSession(k,v);
+  return true;   /* other app keys (e.g. from a newer app version): valid JSON, not read by this version */
+}
+function syncValidHist(e){ if(!syncObj(e)) return false; try{ return JSON.stringify(e).length<=4000; }catch(x){ return false; } }
+/* ---- client (lazy) ---- */
+function syncLoad(){
+  return Promise.reject(new Error("sync off"));   /* demo build */
+  if(!SY.ready) SY.ready=import(SUPABASE_JS).then(mod=>{
+    const sb=mod.createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false,storageKey:SYNC_TOKEN_KEY}});
+    SY.sb=sb;
+    sb.auth.onAuthStateChange((ev,session)=>{ setTimeout(()=>syncOnAuth(ev,session),0); });   /* never await supabase calls inside the callback */
+    return sb;
+  }).catch(e=>{ SY.ready=null; throw e; });
+  return SY.ready;
+}
+function syncHasToken(){ try{ return localStorage.getItem(SYNC_TOKEN_KEY)!=null; }catch(e){ return false; } }
+function syncOnAuth(ev,session){
+  SY.authKnown=true;
+  const u=session&&session.user;
+  if(u&&typeof u.id==="string"){
+    if((SY.user&&SY.user.id===u.id)||SY.joining===u.id) return;
+    SY.joining=u.id; syncSignedIn(u).catch(()=>{}).then(()=>{ SY.joining=null; });
+  } else if(!u){ SY.user=null; syncBoxRender(); }
+}
+async function syncSignedIn(user){
+  let m=syncMeta();
+  if(m.uid&&m.uid!==user.id&&syncLocalKeys().length){
+    /* another account's data is still here (its session ended without "Sign out") */
+    if(!confirm("This device still has workout data from "+(m.email||"another account")+". Remove it from this device and load "+(user.email||"this account")+"'s data instead?")){
+      try{ await SY.sb.auth.signOut({scope:"local"}); }catch(e){}
+      syncDropToken(); SY.user=null; SY.step="email"; SY.msg="Not signed in."; syncBoxRender(); return;
+    }
+    syncClearLocal(); m=syncMeta();
+  }
+  if(m.uid!==user.id){
+    /* first sign-in on this device: everything already here gets uploaded (and merged with the account) */
+    m.uid=user.id; m.hsync={};
+    syncLocalKeys().forEach(k=>{ if(k!==SYNC_HIST){ if(!(k in m.ts)) m.ts[k]=0; m.dirty[k]=1; } });
+    syncHistIds();
+  }
+  m.email=typeof user.email==="string"?user.email:""; syncSaveMeta();
+  SY.user={id:user.id,email:m.email}; SY.step="email"; SY.msg="";
+  syncBoxRender();
+  return syncRun(true);
+}
+function syncSchedule(){
+  if(!SYNC_ENABLED||!SY.sb||!SY.user) return;
+  clearTimeout(SY.timer); SY.timer=setTimeout(()=>syncRun(false),1500);
+}
+function syncRetryLater(){
+  clearTimeout(SY.retry); SY.retry=setTimeout(()=>syncRun(true),Math.min(300000,15000*Math.pow(2,SY.fails))); SY.fails=Math.min(SY.fails+1,5);
+}
+/* single-flight: full=true pulls+merges before pushing; false only pushes pending changes */
+function syncRun(full){
+  if(!SYNC_ENABLED||!SY.sb||!SY.user) return Promise.resolve(false);
+  SY.want=Math.max(SY.want,full?2:1);
+  if(SY.busy) return SY.busy;
+  SY.busy=(async()=>{
+    await null;   /* yield first: SY.busy must be assigned before this body can finish and clear it */
+    let ok=true, changed=false;
+    try{
+      while(SY.want){
+        const f=SY.want===2; SY.want=0;
+        if(navigator.onLine===false) throw new Error("offline");
+        SY.state="syncing"; syncUI();
+        if(f&&await syncPull()) changed=true;
+        await syncPush();
+      }
+      const m=syncMeta(); m.last=Date.now(); syncSaveMeta();
+      SY.state=""; SY.fails=0; clearTimeout(SY.retry);
+    }catch(e){ ok=false; SY.want=0; SY.state=navigator.onLine===false?"offline":"error"; if(SY.user) syncRetryLater(); }
+    SY.busy=null; syncUI();
+    if(changed) syncRerender();
+    return ok;
+  })();
+  return SY.busy;
+}
+async function syncPage(table,cols,order){
+  const out=[];
+  for(let from=0;from<200000;from+=1000){
+    const r=await SY.sb.from(table).select(cols).eq("user_id",SY.user.id).order(order).range(from,from+999);
+    if(!r||r.error) throw (r&&r.error)||new Error("pull failed");
+    const d=Array.isArray(r.data)?r.data:[]; out.push.apply(out,d); if(d.length<1000) break;
+  }
+  return out;
+}
+async function syncPull(){
+  const uid=SY.user.id;
+  const kv=await syncPage("wfg_kv","key,value,deleted,updated_at","key");
+  const hist=await syncPage("wfg_history","id,entry,created_at","created_at");
+  if(!SY.user||SY.user.id!==uid) throw new Error("account changed");
+  const m=syncMeta(); let changed=false;
+  kv.forEach(row=>{
+    if(!syncObj(row)) return;
+    const k=row.key; if(!syncIsKey(k)||k===SYNC_HIST) return;
+    const R=Date.parse(row.updated_at); if(!isFinite(R)) return;
+    const del=row.deleted===true;
+    let cur=null; try{ cur=localStorage.getItem(k); }catch(e){ return; }
+    if(!del&&!syncValid(k,row.value)){   /* malformed remote value: never applied; heal it from a local copy */
+      if(cur!=null){ m.ts[k]=Math.max(m.ts[k]||0,R+1); m.dirty[k]=1; } return;
+    }
+    const L=m.ts[k]||0, same=del?cur==null:cur===row.value;
+    if(R>L||(R===L&&!same)){
+      if(!same){ try{ if(del) localStorage.removeItem(k); else localStorage.setItem(k,row.value); changed=true; }catch(e){ return; } }
+      m.ts[k]=R; delete m.dirty[k];
+    } else if(R===L) delete m.dirty[k];
+    else m.dirty[k]=1;
+  });
+  const local=syncHistIds(), have={}, before=JSON.stringify(local);
+  local.forEach(e=>{ if(syncObj(e)&&typeof e.id==="string") have[e.id]=1; });
+  const add=[];
+  hist.forEach(row=>{
+    if(!syncObj(row)||typeof row.id!=="string"||!SYNC_ID_RE.test(row.id)||!syncValidHist(row.entry)) return;
+    m.hsync[row.id]=1;
+    if(!have[row.id]){ have[row.id]=1; add.push(Object.assign({},row.entry,{id:row.id})); }
+  });
+  if(add.length){
+    const dt=e=>(syncObj(e)&&typeof e.date==="string")?e.date:"";
+    const all=local.concat(add).map((e,i)=>[e,i]);
+    all.sort((a,b)=>{ const x=dt(a[0]),y=dt(b[0]); return x<y?-1:x>y?1:a[1]-b[1]; });
+    const merged=JSON.stringify(all.map(p=>p[0]).slice(-200));   /* same 200 cap as finish(); the server keeps everything */
+    if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){} }
+  }
+  syncSaveMeta();
+  return changed;
+}
+async function syncPush(){
+  const uid=SY.user.id, m=syncMeta();
+  const keys=Object.keys(m.dirty).filter(k=>syncIsKey(k)&&k!==SYNC_HIST);
+  Object.keys(m.dirty).forEach(k=>{ if(!syncIsKey(k)||k===SYNC_HIST) delete m.dirty[k]; });
+  for(let i=0;i<keys.length;i+=200){
+    const part=keys.slice(i,i+200), snap={};
+    const rows=part.map(k=>{ let v=null; try{ v=localStorage.getItem(k); }catch(e){} snap[k]=m.ts[k]||0;
+      return {user_id:uid,key:k,value:v,deleted:v==null,updated_at:new Date(snap[k]).toISOString()}; });
+    const r=await SY.sb.from("wfg_kv").upsert(rows,{onConflict:"user_id,key"});
+    if(!r||r.error) throw (r&&r.error)||new Error("push failed");
+    if(!SY.user||SY.user.id!==uid) return;
+    part.forEach(k=>{ if((m.ts[k]||0)===snap[k]) delete m.dirty[k]; });
+    syncSaveMeta();
+  }
+  const rows=syncHistIds().filter(e=>syncObj(e)&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]&&syncValidHist(e)).map(e=>({user_id:uid,id:e.id,entry:e}));
+  for(let i=0;i<rows.length;i+=200){
+    const part=rows.slice(i,i+200);
+    const r=await SY.sb.from("wfg_history").upsert(part,{onConflict:"user_id,id",ignoreDuplicates:true});   /* insert-only (ON CONFLICT DO NOTHING) */
+    if(!r||r.error) throw (r&&r.error)||new Error("push failed");
+    if(!SY.user||SY.user.id!==uid) return;
+    part.forEach(x=>{ m.hsync[x.id]=1; }); syncSaveMeta();
+  }
+}
+function syncRerender(){
+  const a=document.activeElement;
+  if(location.hash==="#/go"||(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return;   /* never yank a workout or a half-typed field */
+  render();
+}
+function syncDropToken(){ try{ localStorage.removeItem(SYNC_TOKEN_KEY); localStorage.removeItem(SYNC_TOKEN_KEY+"-code-verifier"); localStorage.removeItem(SYNC_TOKEN_KEY+"-user"); }catch(e){} }
+/* Clears this person's app data from the device (every app key + sync metadata). A future
+   family-profiles feature can stash keys per profile here instead of deleting them. */
+function syncClearLocal(){
+  syncLocalKeys().forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} });
+  try{ localStorage.removeItem(SYNC_META); }catch(e){}
+  SY.meta=null;
+}
+async function syncSignOut(){
+  if(!SYNC_ENABLED) return;
+  syncMsg("Saving your changes…");
+  if(SY.sb&&SY.user&&navigator.onLine!==false){
+    try{ await Promise.race([syncRun(false),new Promise(r=>setTimeout(r,10000))]); }catch(e){}
+  }
+  const n=syncPendingCount();
+  if(n&&!confirm("Some changes on this device haven't synced to your account yet"+(navigator.onLine===false?" (you're offline)":"")+". Signing out now erases them from this device. Sign out anyway?")){
+    syncMsg("Still signed in. Your changes will sync when you're back online."); return;
+  }
+  SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry);
+  if(SY.sb){ try{ await Promise.race([SY.sb.auth.signOut({scope:"local"}),new Promise(r=>setTimeout(r,3000))]); }catch(e){} }
+  syncDropToken(); syncClearLocal();
+  SY.user=null; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
+  hideRest(); stopHold(); pickMode=null;
+  if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
+}
+/* ---- UI (About → Your data; only rendered when SYNC_ENABLED) ---- */
+function syncWho(){
+  if(SY.user) return SY.user.email||"your account";
+  if(!SY.authKnown&&syncHasToken()){ const m=syncMeta(); if(m.uid) return m.email||"your account"; }
+  return null;
+}
+function syncWhen(t){
+  const d=new Date(t), tm=d.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});
+  return ymd(d)===today()?tm:ymd(d)+" "+tm;
+}
+function syncStatusText(){
+  const who=syncWho(); if(!who) return "";
+  let st;
+  if(navigator.onLine===false||SY.state==="offline") st="Offline — changes will sync when you're back online";
+  else if(SY.state==="syncing") st="Syncing…";
+  else if(SY.state==="error") st="Couldn't sync — will retry";
+  else if(!SY.sb) st="Connecting…";
+  else if(syncPendingCount()) st="Changes waiting to sync";
+  else { const m=syncMeta(); st=m.last?"Last synced "+syncWhen(m.last):"Not synced yet"; }
+  return "Signed in as "+who+" · "+st;
+}
+function syncUI(){ const el=$("syncStatus"); if(el) el.textContent=syncStatusText(); }
+function syncMsg(t){ SY.msg=t; const el=$("syncMsg"); if(el) el.textContent=t; }
+function syncBoxHtml(){
+  if(!SYNC_ENABLED) return "";
+  let h;
+  if(syncWho()){
+    h='<p class="small" id="syncStatus">'+esc(syncStatusText())+'</p>'+
+      '<p><button type="button" class="linkbtn" id="syncNowBtn">Sync now</button> <button type="button" class="linkbtn" id="signOutBtn">Sign out</button></p>';
+  } else if(SY.step==="code"){
+    h='<p class="muted small">Enter the 6-digit code emailed to '+esc(SY.email)+'.</p>'+
+      '<p class="syncrow"><input id="syncCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" placeholder="123456" aria-label="6-digit code"><button type="button" class="linkbtn" id="verifyBtn">Sign in</button></p>'+
+      '<p><button type="button" class="linkbtn small" id="syncBackBtn">Use a different email</button> <button type="button" class="linkbtn small" id="resendBtn">Send a new code</button></p>';
+  } else {
+    h='<p class="muted small">Sign in with your email to sync across your devices.</p>'+
+      '<p class="syncrow"><input id="syncEmail" type="email" autocomplete="email" placeholder="you@example.com" aria-label="Email" value="'+esc(SY.email)+'"><button type="button" class="linkbtn" id="sendCodeBtn">Email me a code</button></p>';
+  }
+  return '<div class="syncbox" id="syncBox"><h2 class="small">Sync</h2>'+h+'<p class="small muted" id="syncMsg" role="status">'+esc(SY.msg)+'</p></div>';
+}
+function syncBoxRender(){
+  const box=$("syncBox"); if(!box) return;
+  const a=document.activeElement; if(a&&box.contains(a)&&a.tagName==="INPUT"&&SY.step==="email"&&!syncWho()) return;
+  box.outerHTML=syncBoxHtml(); syncWire();
+}
+function syncErr(e,fallback){
+  if(navigator.onLine===false) return "You're offline. Try again when you're connected.";
+  const s=e&&(e.status||0), t=String(e&&(e.code||e.message)||"");
+  if(s===429||/rate.?limit/i.test(t)) return "Too many emails sent. Wait a few minutes and try again.";
+  return fallback;
+}
+async function syncSendCode(){
+  const inp=$("syncEmail"), email=(inp?inp.value:SY.email).trim().toLowerCase();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254){ syncMsg("Enter a valid email address."); return; }
+  SY.email=email; syncMsg("Sending code…");
+  try{
+    const sb=await syncLoad();
+    const r=await sb.auth.signInWithOtp({email,options:{shouldCreateUser:true}});
+    if(!r||r.error) throw (r&&r.error)||new Error("otp");
+    SY.step="code"; SY.msg="Code sent. It can take a minute to arrive."; syncBoxRender();
+    const c=$("syncCode"); if(c) c.focus();
+  }catch(e){ syncMsg(syncErr(e,"Couldn't send the code. Try again.")); }
+}
+async function syncVerify(){
+  const token=(($("syncCode")||{}).value||"").replace(/\D/g,"");
+  if(token.length!==6){ syncMsg("Enter the 6-digit code from the email."); return; }
+  syncMsg("Signing in…");
+  try{
+    const sb=await syncLoad();
+    const r=await sb.auth.verifyOtp({email:SY.email,token,type:"email"});
+    if(!r||r.error||!r.data||!r.data.session) throw (r&&r.error)||new Error("verify");
+    const c=$("syncCode"); if(c) c.blur();
+    syncOnAuth("SIGNED_IN",r.data.session);
+  }catch(e){ syncMsg(syncErr(e,"That code didn't work. Check it, or send a new one.")); }
+}
+function syncWire(){
+  if(!SYNC_ENABLED) return;
+  const on=(id,f)=>{ const el=$(id); if(el) el.onclick=f; };
+  on("sendCodeBtn",syncSendCode); on("resendBtn",syncSendCode); on("verifyBtn",syncVerify);
+  on("syncBackBtn",()=>{ SY.step="email"; SY.msg=""; syncBoxRender(); });
+  on("syncNowBtn",()=>{ if(!SY.sb) syncLoad().catch(()=>{}); syncRun(true); syncUI(); });
+  on("signOutBtn",()=>{ syncSignOut(); });
+  const em=$("syncEmail"); if(em) em.onkeydown=e=>{ if(e.key==="Enter") syncSendCode(); };
+  const cd=$("syncCode"); if(cd) cd.onkeydown=e=>{ if(e.key==="Enter") syncVerify(); };
+}
+function syncInit(){
+  if(!SYNC_ENABLED) return;
+  const resume=()=>{ if(!SY.sb){ if(syncHasToken()) syncLoad().catch(()=>{ syncUI(); }); return; } syncRun(true); };
+  window.addEventListener("online",()=>{ syncUI(); resume(); });
+  window.addEventListener("offline",()=>{ SY.state="offline"; syncUI(); });
+  document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&SY.sb) syncRun(true); });
+  if(syncHasToken()) syncLoad().catch(()=>{ SY.state="error"; syncUI(); });   /* supabase-js is only fetched for a signed-in device */
+}
 function viewAbout(){
   const ramp=rampActive();
   app.innerHTML='<div class="wrap about"><p><a href="#/" id="backHome">← Home</a></p><h1>About the plan</h1>'+
@@ -1162,12 +1527,13 @@ function viewAbout(){
     '<div class="card"><h2>Rules</h2><ul>'+RULES.map(r=>'<li>'+esc(r)+'</li>').join("")+'</ul></div>'+
     '<h2 class="sec" id="homePlan">At home</h2><p class="muted small">'+esc(EQUIP)+'</p>'+planCards("home")+
     '<h2 class="sec" id="gymPlan">Gym</h2>'+planCards("gym")+
-    '<div class="card"><h2>Your data</h2><p class="muted small">Saved on this device only.</p>'+
+    '<div class="card"><h2>Your data</h2><p class="muted small">'+(SYNC_ENABLED&&syncWho()?'Saved on this device and synced to your account.':'Saved on this device only.')+'</p>'+
     '<p><button type="button" class="linkbtn" id="exportBtn">Export my data</button></p>'+
-    '<p><label class="linkbtn">Import<input type="file" id="importFile" accept="application/json,.json" hidden></label></p></div>'+
+    '<p><label class="linkbtn">Import<input type="file" id="importFile" accept="application/json,.json" hidden></label></p>'+syncBoxHtml()+'</div>'+
     FOOT+'</div>';
   $("exportBtn").onclick=()=>exportBackup();
   $("importFile").onchange=e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=""; if(!f) return; f.text().then(importBackup).catch(()=>alert("Couldn't read that file.")); };
+  if(SYNC_ENABLED) syncWire();
 }
 
 function viewExercise(ref){
@@ -1215,6 +1581,7 @@ $("resetDemo").onclick=()=>{ hideRest(); stopHold();
   try{ const ks=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(okKey(k)) ks.push(k); } ks.forEach(k=>localStorage.removeItem(k)); }catch(e){}
   if(location.hash&&location.hash!=="#/") location.hash="#/"; else render(); window.scrollTo(0,0); };
 render();
+if(SYNC_ENABLED) syncInit();
 
 </script>
 </body>
