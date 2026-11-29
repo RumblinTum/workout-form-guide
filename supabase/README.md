@@ -32,7 +32,9 @@ it holds no secrets.
      (Supabase normally grants every API role *all* privileges on new tables, TRUNCATE
      included; the script revokes those first and grants back only what the app uses.)
    - d) Exactly 6 rows, all for `authenticated`, matching c).
-   - e) `false, false`.
+   - e) `false, false, false, false`.
+   - e2) 3 triggers: `wfg_history_cap_rows`, `wfg_kv_cap_rows`, `wfg_kv_keep_newest`.
+   - e3) 1 row: `wfg_history_entry_size`.
 4. Optional extra check: run the commented-out `set role anon; ...` block. A
    "permission denied" error is the **correct** result.
 
@@ -128,7 +130,24 @@ Check the file: `sha256sum vendor/supabase-js-2.119.2.umd.js`. To upgrade, downl
 then update `SUPABASE_JS`, `SUPABASE_JS_SRI` (`openssl dgst -sha384 -binary FILE | base64`)
 and this table.
 
-## 6. Free-tier email limit
+## 6. Close sign-ups once the family is in
+
+The project URL and anon key are public (they're in `index.html`), so while sign-ups are open
+anyone can request a code for their own email and get an account. RLS keeps them out of your
+data, and `schema.sql` caps every account (2,000 settings/workout rows, 5,000 history entries,
+200,000 characters per value), but a stranger could still use up free-tier space. So:
+
+1. Have **everyone in the family sign in once** on any device (that creates their account).
+   Check **Authentication → Users**: each person should be listed.
+2. **Authentication → Sign In / Providers** (in older dashboards: **Authentication → Settings**):
+   turn **off** **Allow new users to sign up**, and click **Save**.
+3. Existing people keep signing in with a code as before. A new email gets no code; the app says new
+   sign-ups are turned off.
+
+**To add someone later:** turn **Allow new users to sign up** back on, have them sign in once,
+then turn it off again.
+
+## 7. Free-tier email limit
 
 Supabase's built-in email sender is meant for testing and is heavily
 rate-limited (only a few auth emails per hour across the whole project). That's
@@ -168,7 +187,8 @@ removes the shared limit. You don't need it to get started.
   a time, and every step re-reads the shared state, so tabs don't undo each other's edits.
   Signing out in one tab signs out the others.
 - **Items too large to sync** (a value over 200,000 characters or a history entry over
-  4,000, which the app never normally produces), or rows the database refuses, stay on
+  4,000, which the app never normally produces), or rows the database refuses (for example
+  once an account reaches the 2,000-row / 5,000-entry limit, decades of normal use), stay on
   the device only. The sync status says how many there are. They don't block the rest
   of the sync and don't trigger the sign-out warning.
 - **Sign out** uploads pending changes first. If it can't (for example you're

@@ -39,6 +39,12 @@ create table if not exists public.wfg_history (
   primary key (user_id, id)
 );
 
+-- Size limit on history entries (the app keeps anything larger on the device only). Added with ALTER
+-- so that re-running this file also adds it to a table created by an earlier version.
+-- length(entry::text) counts jsonb's text form, e.g. {"day": "A", "done": 18}; the app measures the same way.
+alter table public.wfg_history drop constraint if exists wfg_history_entry_size;
+alter table public.wfg_history add constraint wfg_history_entry_size check (length(entry::text) <= 4000);
+
 -- ---------------------------------------------------------------------------
 -- 2. Last-writer-wins guard, applied to every UPDATE of an existing row (an upsert that hits an
 --    existing key is an UPDATE). The incoming row is silently ignored (the stored row is kept) when:
@@ -92,6 +98,59 @@ create trigger wfg_kv_keep_newest
 
 -- Nobody needs to call the trigger function directly (triggers fire without EXECUTE privilege).
 revoke execute on function public.wfg_kv_keep_newest() from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 2b. Per-account row limit. Anyone who knows the (public) project URL and anon key can create an account
+--     while sign-ups are open (see README, "Close sign-ups"), so no single account may fill the free-tier
+--     database. The limits are far above what one person's workouts produce (about 160 kv rows and 160
+--     history entries per year of 3 workouts a week): 2000 wfg_kv rows and 5000 wfg_history rows.
+--     An upsert that hits an existing row is not counted (BEFORE INSERT fires for it too, so the trigger
+--     checks). Over the limit the insert fails with check_violation (23514); the app then keeps that item
+--     on the device only, like any other refused row.
+--     Not SECURITY DEFINER: it runs as the signed-in user, so RLS limits the count to their own rows.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.wfg_cap_rows()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+declare
+  n bigint;
+begin
+  -- one account's inserts take turns, so two concurrent batches can't both slip under the limit
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(tg_table_name || ':' || new.user_id::text));
+  if tg_table_name = 'wfg_kv' then
+    if exists (select 1 from public.wfg_kv where user_id = new.user_id and key = new.key) then
+      return new;  -- becomes an update (upsert): no new row
+    end if;
+    select count(*) into n from public.wfg_kv where user_id = new.user_id;
+    if n >= 2000 then
+      raise exception 'wfg_kv: this account already stores the maximum of 2000 rows' using errcode = 'check_violation';
+    end if;
+  else
+    if exists (select 1 from public.wfg_history where user_id = new.user_id and id = new.id) then
+      return new;  -- ON CONFLICT DO NOTHING: no new row
+    end if;
+    select count(*) into n from public.wfg_history where user_id = new.user_id;
+    if n >= 5000 then
+      raise exception 'wfg_history: this account already stores the maximum of 5000 entries' using errcode = 'check_violation';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists wfg_kv_cap_rows on public.wfg_kv;
+create trigger wfg_kv_cap_rows
+  before insert on public.wfg_kv
+  for each row execute function public.wfg_cap_rows();
+drop trigger if exists wfg_history_cap_rows on public.wfg_history;
+create trigger wfg_history_cap_rows
+  before insert on public.wfg_history
+  for each row execute function public.wfg_cap_rows();
+
+revoke execute on function public.wfg_cap_rows() from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- 3. Row Level Security: each user sees and writes only rows where user_id = their id.
@@ -163,9 +222,18 @@ cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'),
 where has_table_privilege(r.role, 'public.' || t.tbl, p.priv)
 order by 1, 2, 3;
 
--- e) Expect false, false: the API roles can't call the trigger function directly.
+-- e) Expect false, false, false, false: the API roles can't call the trigger functions directly.
 select has_function_privilege('anon', 'public.wfg_kv_keep_newest()', 'execute') as anon_exec,
-       has_function_privilege('authenticated', 'public.wfg_kv_keep_newest()', 'execute') as authenticated_exec;
+       has_function_privilege('authenticated', 'public.wfg_kv_keep_newest()', 'execute') as authenticated_exec,
+       has_function_privilege('anon', 'public.wfg_cap_rows()', 'execute') as anon_exec_cap,
+       has_function_privilege('authenticated', 'public.wfg_cap_rows()', 'execute') as authenticated_exec_cap;
+
+-- e2) Expect 3 rows: wfg_history_cap_rows, wfg_kv_cap_rows (row limits, BEFORE INSERT) and
+--     wfg_kv_keep_newest (last-writer-wins, BEFORE UPDATE).
+select tgname, tgrelid::regclass as on_table from pg_trigger where tgname like 'wfg_%' and not tgisinternal order by 1;
+
+-- e3) Expect 1 row: wfg_history_entry_size (history entries up to 4000 characters).
+select conname from pg_constraint where conname = 'wfg_history_entry_size';
 
 -- f) Signed-out visitors see nothing. Run these three lines together; expect an error
 --    ("permission denied for table wfg_kv"), which is the correct result. Then the

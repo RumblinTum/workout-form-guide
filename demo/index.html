@@ -499,7 +499,7 @@ function sanitizeSession(s,key){
 function stampIds(s){
   if(Array.isArray(s.ids)) return s;
   const ids=sessionItemIds(s);
-  if(ids.length&&ids.length===s.sets.length){ s.ids=ids.slice(); s.v=2; save(s); }
+  if(ids.length&&ids.length===s.sets.length){ s.ids=ids.slice(); s.v=2; save(s,true); }   /* s was just read from s.key */
   return s;
 }
 function loadSession(k){ const s=sanitizeSession(store.get(k),k); return s?stampIds(s):null; }
@@ -521,7 +521,10 @@ function reconcile(s){
   return s;
 }
 function current(){ const k=store.get("wfg-demo-current"); if(!k) return null; let s=loadSession(k); if(!s||s.completed) return null; s=migrate(s); return s?reconcile(stampIds(s)):null; }
-function save(s){ return store.set(s.key, s); }
+/* With sync on, another tab can sign out and wipe this device's data while this tab still holds the open
+   workout in memory: only write a session that is still the open workout (or is being started now, or was
+   just read from storage in the same synchronous step, as stampIds does). Returns false if nothing was written. */
+function save(s,force){ if(SYNC_ENABLED&&!force&&store.get("wfg-demo-current")!==s.key) return false; return store.set(s.key, s); }
 function startSession(mode){
   let s=current(); if(s) return s;
   if(!PLANS[mode]) return null;
@@ -530,7 +533,7 @@ function startSession(mode){
   s={key:"wfg-demo-session:"+mode+":"+day+":"+date, v:2, mode, day, date, ramp, idx:0, startedAt:Date.now(),
      ids:PLANS[mode][day].map(it=>it.id),
      sets:PLANS[mode][day].map(it=>blankSets(it,ramp))};
-  if(!save(s)) return null;                        // nothing was stored: the warning banner says why
+  if(!save(s,true)) return null;                        // nothing was stored: the warning banner says why
   store.set("wfg-demo-current", s.key); store.set("wfg-demo-mode", mode);
   return s;
 }
@@ -970,12 +973,12 @@ function viewWorkout(){
     '<button class="btn primary" id="nextBtn">'+(i===items.length-1?'Finish':'Next')+'</button></div></div>';
   mountFigure($("anim"),it.id);
   $("homeBtn").onclick=()=>go("#/");
-  const fresh=()=>{ const cur=current()||s;
+  const fresh=()=>{ const cur=current()||(SYNC_ENABLED?null:s); if(!cur) return null;   /* sync: the workout was cleared (signed out in another tab) */
     app.querySelectorAll("[data-reps]").forEach(inp=>{ const x=cur.sets[i]&&cur.sets[i][+inp.dataset.reps]; if(x) x.r=inp.value.slice(0,3); });
     app.querySelectorAll("[data-wt]").forEach(inp=>{ const x=cur.sets[i]&&cur.sets[i][+inp.dataset.wt]; if(!x) return; const v=cleanWt(inp.value); x.w=v; if(!+inp.dataset.wt&&v) setWeight(s.mode,it.id,v); });
     return cur; };
-  $("backBtn").onclick=()=>{ cancelRest(false); const cur=fresh(); cur.idx=Math.max(0,i-1); save(cur); render(); window.scrollTo(0,0); };
-  $("nextBtn").onclick=()=>{ cancelRest(false); if(i===items.length-1){ finish(fresh()); return; } const cur=fresh(); cur.idx=i+1; save(cur); render(); window.scrollTo(0,0); };
+  $("backBtn").onclick=()=>{ cancelRest(false); const cur=fresh(); if(!cur){ go("#/"); return; } cur.idx=Math.max(0,i-1); save(cur); render(); window.scrollTo(0,0); };
+  $("nextBtn").onclick=()=>{ cancelRest(false); const cur=fresh(); if(!cur){ go("#/"); return; } if(i===items.length-1){ finish(cur); return; } cur.idx=i+1; save(cur); render(); window.scrollTo(0,0); };
   app.querySelectorAll("[data-set]").forEach(b=>b.onclick=()=>{
     unlockAudio();
     app.querySelectorAll(".set input.need").forEach(n=>n.classList.remove("need"));
@@ -1199,7 +1202,10 @@ const SYNC_PREJOIN="wfgsync:prejoin";   /* automatic backup of this device's dat
 const SYNC_HIST="wfg-demo-history";
 const SYNC_TOKEN_KEY="sb-"+(SYNC_URL.replace(/^https:\/\//,"").split(".")[0]||"x")+"-auth-token";
 const SYNC_ID_RE=/^[A-Za-z0-9_-]{1,64}$/;
-const SYNC_MAX_VALUE=200000, SYNC_MAX_ENTRY=4000;   /* same limits as the CHECK constraints in supabase/schema.sql */
+/* Same limits as the CHECK constraints in supabase/schema.sql: wfg_kv.value <= 200000 characters and
+   wfg_history.entry <= 4000 characters of jsonb's text form (see syncEntryLen). Rows over the limit stay on
+   this device; schema.sql also caps how many rows one account may store (wfg_cap_rows). */
+const SYNC_MAX_VALUE=200000, SYNC_MAX_ENTRY=4000;
 function syncOwn(o,k){ return typeof k==="string"&&Object.prototype.hasOwnProperty.call(o,k); }
 function syncIsKey(k){ return typeof k==="string"&&k.indexOf("wfg-demo-")===0&&k.length<=200; }
 function syncObj(v){ return !!v&&typeof v==="object"&&!Array.isArray(v); }
@@ -1333,7 +1339,14 @@ function syncValid(k,raw){
   if(k.indexOf("wfg-demo-session:")===0) return syncOkSession(k,v);
   return true;   /* other app keys (e.g. from a newer app version): valid JSON, not read by this version */
 }
-function syncValidHist(e){ if(!syncObj(e)) return false; try{ return JSON.stringify(e).length<=SYNC_MAX_ENTRY; }catch(x){ return false; } }
+/* length of the entry as Postgres measures length(entry::text): jsonb's text form is JSON.stringify's plus a
+   space after every ':' and ',' outside strings */
+function syncEntryLen(e){
+  const j=JSON.stringify(e); let n=j.length, q=false;
+  for(let i=0;i<j.length;i++){ const c=j[i]; if(q){ if(c==="\\") i++; else if(c==='"') q=false; } else if(c==='"') q=true; else if(c===":"||c===",") n++; }
+  return n;
+}
+function syncValidHist(e){ if(!syncObj(e)) return false; try{ return syncEntryLen(e)<=SYNC_MAX_ENTRY; }catch(x){ return false; } }
 function syncDone(raw){ const v=raw==null?null:syncParse(raw); return syncObj(v)&&v.completed===true; }
 function syncIsFieldMap(k){ return k==="wfg-demo-restx"||k.indexOf("wfg-demo-w:")===0; }
 /* ---- restoring a backup ---- */
@@ -1363,6 +1376,10 @@ function syncImportMerge(data){
       }
       if(!syncValid(k,raw)) return;
       if(cur==null){ localStorage.setItem(k,raw); zero.push(k); return; }   /* write time 0: anything in the account wins */
+      if(k.indexOf("wfg-demo-session:")===0){   /* a completed workout always beats an in-progress copy of it */
+        if(syncDone(raw)&&!syncDone(cur)){ localStorage.setItem(k,raw); edited.push(k); }
+        return;
+      }
       if(syncIsFieldMap(k)){
         const a=syncParse(cur), b=syncParse(raw); if(!syncObj(a)||!syncObj(b)) return;
         let n=0; Object.keys(b).forEach(f=>{ if(!syncOwn(a,f)){ a[f]=b[f]; n++; } });
@@ -1438,7 +1455,7 @@ async function syncSignedIn(user){
     syncHistIds();
   }
   m.email=typeof user.email==="string"?user.email:""; syncSaveMeta(m);
-  SY.user={id:user.id,email:m.email}; SY.step="email"; SY.msg="";
+  SY.user={id:user.id,email:m.email}; SY.seen=user.id; SY.step="email"; SY.msg="";
   syncBoxRender();
   return syncRun(true);
 }
@@ -1510,7 +1527,7 @@ function syncPullRow(m,row,join){
     return false;
   }
   const win=t=>{ m.ts[k]=Math.max(L,R+1,t||0); m.hw=Math.max(m.hw,m.ts[k]); m.dirty[k]=1; return false; };   /* local copy must win */
-  const take=()=>{ if(!same) syncSetLocal(k,val); m.ts[k]=R; delete m.dirty[k]; return !same; };     /* remote copy wins */
+  const take=()=>{ if(!same) syncSetLocal(k,val); if(val==null) delete m.ts[k]; else m.ts[k]=R; delete m.dirty[k]; return !same; };     /* remote copy wins (a deletion leaves no per-key entry: m.hw already outranks R) */
   if(k.indexOf("wfg-demo-session:")===0){
     /* a completed workout always beats an in-progress copy or a deletion of the same session key (the
        server trigger enforces the same rule), whatever the write times say */
@@ -1596,7 +1613,8 @@ async function syncPush(uid){
     if(!syncSame(uid)) return;
     m=syncMeta();
     rows.forEach(r=>{ const k=r.key; if((m.ts[k]||0)!==snap[k]) return;   /* edited again meanwhile: stays pending */
-      delete m.dirty[k]; if(bad.indexOf(k)>=0) m.rej[k]=snap[k]; });
+      delete m.dirty[k]; if(bad.indexOf(k)>=0) m.rej[k]=snap[k]; else if(r.value==null) delete m.ts[k]; });   /* acknowledged deletion: the server row
+      now outranks every older write, and later local writes are stamped past m.hw, so its wfgsync:k:* entry can go */
     syncSaveMeta(m);
   }
   m=syncMeta();
@@ -1634,7 +1652,7 @@ async function syncSignOut(){
   SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry);
   if(SY.sb){ try{ await Promise.race([SY.sb.auth.signOut({scope:"local"}),new Promise(r=>setTimeout(r,3000))]); }catch(e){} }
   syncDropToken(); syncClearLocal();
-  SY.user=null; SY.authKnown=true; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
+  SY.user=null; SY.seen=null; SY.authKnown=true; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
   hideRest(); stopHold(); pickMode=null;
   if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
 }
@@ -1688,8 +1706,9 @@ function syncBoxRender(){
 }
 function syncErr(e,fallback){
   if(navigator.onLine===false) return "You're offline. Try again when you're connected.";
-  const s=e&&(e.status||0), t=String(e&&(e.code||e.message)||"");
+  const s=e&&(e.status||0), t=String(e&&e.code||"")+" "+String(e&&e.message||"");
   if(s===429||/rate.?limit/i.test(t)) return "Too many emails sent. Wait a few minutes and try again.";
+  if(/signup.?disabled|signups? not allowed/i.test(t)) return "This email doesn't have an account yet, and new sign-ups are turned off. Ask whoever set up sync to turn sign-ups on for a moment, then try again.";
   return fallback;
 }
 async function syncSendCode(){
@@ -1734,12 +1753,17 @@ function syncInit(){
   window.addEventListener("offline",()=>{ SY.state="offline"; syncUI(); });
   document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&SY.sb) resume(); });
   /* another tab signed out or switched account: follow it instead of syncing under the old account */
+  SY.seen=syncMeta().uid||null;
   window.addEventListener("storage",e=>{
     if(e.key!==null&&e.key!==SYNC_META&&e.key!==SYNC_TOKEN_KEY&&(typeof e.key!=="string"||e.key.indexOf(SYNC_KMETA)!==0)) return;
-    if(SY.user&&syncMeta().uid!==SY.user.id){
-      SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry); SY.state=""; SY.step="email";
+    const uid=syncMeta().uid||null, was=SY.seen; SY.seen=uid;
+    if((SY.user&&uid!==SY.user.id)||(was&&uid!==was)){
+      /* The device's data was cleared or now belongs to another account. Drop everything this tab holds
+         from before (open workout, rest timer, hold, half-made choices) so none of it is written back. */
+      SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry); SY.state=""; SY.step="email"; SY.msg="";
+      hideRest(); stopHold(); pickMode=null;
       if(syncHasToken()) syncRecover();
-      syncRerender();
+      if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
     } else syncUI();
   });
   if(syncHasToken()) syncLoad().catch(()=>{ SY.state="error"; syncUI(); });   /* the sync library is only fetched for a signed-in device */
