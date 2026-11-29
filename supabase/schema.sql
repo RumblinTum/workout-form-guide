@@ -40,9 +40,16 @@ create table if not exists public.wfg_history (
 );
 
 -- ---------------------------------------------------------------------------
--- 2. Last-writer-wins guard: an upload carrying an OLDER write time than the row
---    already stored is silently ignored (the row is left as it is), so a slow or
---    stale device can never clobber a newer value.
+-- 2. Last-writer-wins guard, applied to every UPDATE of an existing row (an upsert that hits an
+--    existing key is an UPDATE). The incoming row is silently ignored (the stored row is kept) when:
+--    a) it carries an OLDER write time than the stored row, so a slow or stale device can never
+--       clobber a newer value; or
+--    b) the stored row is a COMPLETED workout (a wfg:session:* value with "completed": true) and the
+--       incoming row is a deletion or a not-completed copy of the same session. A device that never
+--       saw the finished workout (for example it started the same day's workout, or tapped "Start
+--       this workout over", before it synced) can't erase it, whatever its clock says.
+--    The app applies the same two rules when it merges pulled rows, so devices converge.
+--    Write times come from device clocks; see "Clock skew" in README.md.
 -- ---------------------------------------------------------------------------
 
 create or replace function public.wfg_kv_keep_newest()
@@ -50,9 +57,29 @@ returns trigger
 language plpgsql
 set search_path = ''
 as $$
+declare
+  old_done boolean := false;
+  new_done boolean := false;
 begin
   if new.updated_at < old.updated_at then
     return null;  -- skip this update, keep the newer row
+  end if;
+  if old.key like 'wfg:session:%' and old.value is not null then
+    begin
+      old_done := coalesce((old.value::jsonb) -> 'completed' = 'true'::jsonb, false);
+    exception when others then
+      old_done := false;   -- stored value isn't JSON: nothing to protect
+    end;
+    if old_done then
+      begin
+        new_done := new.value is not null and coalesce((new.value::jsonb) -> 'completed' = 'true'::jsonb, false);
+      exception when others then
+        new_done := false;
+      end;
+      if not new_done then
+        return null;  -- never replace a finished workout with a deletion or an unfinished copy
+      end if;
+    end if;
   end if;
   return new;
 end;
@@ -62,6 +89,9 @@ drop trigger if exists wfg_kv_keep_newest on public.wfg_kv;
 create trigger wfg_kv_keep_newest
   before update on public.wfg_kv
   for each row execute function public.wfg_kv_keep_newest();
+
+-- Nobody needs to call the trigger function directly (triggers fire without EXECUTE privilege).
+revoke execute on function public.wfg_kv_keep_newest() from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- 3. Row Level Security: each user sees and writes only rows where user_id = their id.
@@ -88,9 +118,13 @@ create policy "history: owner insert" on public.wfg_history for insert to authen
 -- Deliberately NO update or delete policy on wfg_history: it is append-only, enforced by the
 -- database. (The app uploads with INSERT ... ON CONFLICT DO NOTHING, which needs only insert.)
 
--- Belt and braces: the anonymous (signed-out) role gets no table access at all.
-revoke all on public.wfg_kv      from anon;
-revoke all on public.wfg_history from anon;
+-- Table privileges. Supabase's default privileges give anon and authenticated ALL privileges on every
+-- new table in public (including UPDATE, DELETE and TRUNCATE; TRUNCATE ignores RLS). Grants only ever
+-- add to those defaults, so first revoke everything, then grant back exactly what the app needs:
+--   wfg_kv      : select, insert, update, delete (upsert = insert ... on conflict do update)
+--   wfg_history : select, insert only (append-only; upsert with ignoreDuplicates = on conflict do nothing)
+-- anon (signed-out visitors) gets nothing at all. RLS above still decides WHICH rows.
+revoke all on public.wfg_kv, public.wfg_history from public, anon, authenticated;
 grant select, insert, update, delete on public.wfg_kv      to authenticated;
 grant select, insert                 on public.wfg_history to authenticated;
 
@@ -109,14 +143,38 @@ from pg_policies
 where schemaname = 'public' and tablename in ('wfg_kv', 'wfg_history')
 order by tablename, policyname;
 
--- c) Signed-out visitors see nothing. Run these three lines together; expect an error
+-- c) Table privileges for the API roles: expect exactly these two rows and nothing for anon/PUBLIC:
+--      wfg_history | authenticated | INSERT, SELECT
+--      wfg_kv      | authenticated | DELETE, INSERT, SELECT, UPDATE
+select table_name, grantee, string_agg(privilege_type, ', ' order by privilege_type) as privileges
+from information_schema.role_table_grants
+where table_schema = 'public' and table_name in ('wfg_kv', 'wfg_history')
+  and grantee in ('anon', 'authenticated', 'PUBLIC')
+group by table_name, grantee
+order by table_name, grantee;
+
+-- d) The same thing asked of the privilege system directly (counts inherited and PUBLIC grants too).
+--    Expect exactly 6 rows: authenticated may SELECT/INSERT/UPDATE/DELETE wfg_kv and SELECT/INSERT
+--    wfg_history. No anon rows, no TRUNCATE/REFERENCES/TRIGGER, no UPDATE/DELETE on wfg_history.
+select r.role, t.tbl, p.priv
+from (values ('anon'), ('authenticated')) as r(role)
+cross join (values ('wfg_kv'), ('wfg_history')) as t(tbl)
+cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) as p(priv)
+where has_table_privilege(r.role, 'public.' || t.tbl, p.priv)
+order by 1, 2, 3;
+
+-- e) Expect false, false: the API roles can't call the trigger function directly.
+select has_function_privilege('anon', 'public.wfg_kv_keep_newest()', 'execute') as anon_exec,
+       has_function_privilege('authenticated', 'public.wfg_kv_keep_newest()', 'execute') as authenticated_exec;
+
+-- f) Signed-out visitors see nothing. Run these three lines together; expect an error
 --    ("permission denied for table wfg_kv"), which is the correct result. Then the
 --    `reset role` puts you back to normal.
 -- set role anon;
 -- select count(*) from public.wfg_kv;
 -- reset role;
 
--- d) A signed-in user can't see someone else's rows, even with a forged filter.
+-- g) A signed-in user can't see someone else's rows, even with a forged filter.
 --    Replace the uuid with any random uuid (or another user's id from Authentication -> Users):
 --    expect count = 0 rows from other users.
 -- begin;

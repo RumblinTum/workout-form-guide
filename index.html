@@ -180,14 +180,20 @@ h2.sec{font-size:22px;margin:22px 0 2px}
    Supabase project's "Project URL" and "anon public" key (Settings → API).
    Only ever paste the anon/public key here — NEVER the service_role key.
    With the placeholders left in, the app makes no network calls and never
-   loads supabase-js: it behaves exactly as before. */
+   loads the sync library: it behaves exactly as before. */
 const SUPABASE_URL = "https://YOUR-PROJECT-REF.supabase.co";
 const SUPABASE_ANON_KEY = "YOUR-ANON-PUBLIC-KEY";
-const SUPABASE_JS = "https://esm.sh/@supabase/supabase-js@2.119.2";   /* exact pinned version, loaded lazily via import() */
-const SYNC_ENABLED = /^https:\/\/[a-z0-9.-]+$/.test(SUPABASE_URL) && /^[A-Za-z0-9._-]{20,}$/.test(SUPABASE_ANON_KEY) &&
-  SUPABASE_URL.indexOf("YOUR-")<0 && SUPABASE_ANON_KEY.indexOf("YOUR-")<0;   /* derived: no separate on/off flag to flip */
+/* supabase-js 2.119.2 UMD build, vendored in this repo (provenance + sha256 in supabase/README.md). Loaded lazily,
+   only when sync is configured, with Subresource Integrity: the browser refuses it if one byte differs. */
+const SUPABASE_JS = "vendor/supabase-js-2.119.2.umd.js";
+const SUPABASE_JS_SRI = "sha384-A97u3Qnt9GZHURO9YJZRe7VQgGUeFzcv6I1oIGnUTxQrCxnpQMwR0/G8F2zt9abZ";
+const SYNC_URL = SUPABASE_URL.trim().replace(/\/+$/,"").toLowerCase(), SYNC_KEY = SUPABASE_ANON_KEY.trim();   /* tolerate a trailing slash / capitals */
+const SYNC_ENABLED = SUPABASE_URL.indexOf("YOUR-")<0 && SUPABASE_ANON_KEY.indexOf("YOUR-")<0 &&
+  /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(SYNC_URL) && /^[A-Za-z0-9._-]{20,}$/.test(SYNC_KEY);   /* derived: no separate on/off flag to flip */
+if(!SYNC_ENABLED && (SUPABASE_URL.indexOf("YOUR-")<0 || SUPABASE_ANON_KEY.indexOf("YOUR-")<0))
+  console.warn("Sync is off: SUPABASE_URL must look like https://abcdefghijklmnop.supabase.co and SUPABASE_ANON_KEY must be the anon/publishable key (see supabase/README.md).");
 /* ============ end SYNC CONFIG ============ */
-const SY={meta:null,sb:null,ready:null,user:null,authKnown:false,joining:null,busy:null,want:0,timer:0,retry:0,fails:0,state:"",step:"email",email:"",msg:""};   /* sync runtime state (inert when sync is off) */
+const SY={sb:null,ready:null,user:null,authKnown:false,joining:null,declined:null,busy:null,want:0,timer:0,retry:0,fails:0,state:"",step:"email",email:"",msg:""};   /* sync runtime state (inert when sync is off) */
 /* ============ PLAN DATA (edit here) ============ */
 /* bw: no weight field; wLabel: custom weight label */
 const EX = {
@@ -526,7 +532,7 @@ function finish(s){
   store.set("wfg:last",{day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t});
   const h=store.get("wfg:history")||[], he={day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t};
   if(SYNC_ENABLED) he.id=syncNewId();   /* stable id so history can be merged across devices by union */
-  h.push(he); store.set("wfg:history",h.slice(-200));
+  h.push(he); store.set("wfg:history",SYNC_ENABLED?syncTrimHist(h):h.slice(-200));
   store.del("wfg:current"); pickMode=null;
   go("#/done");
 }
@@ -1132,10 +1138,10 @@ function backupDue(){
   if(seen&&dayDiff(seen,today())<BACKUP_DAYS) return false;
   return finishedSessions().length>=2;
 }
-function exportBackup(){
+function exportBackup(o,label){
   try{
-    const obj=collectBackup(), name="workout-backup-"+obj.exportedAt+".json";
-    store.set("wfg:lastExport",obj.exportedAt);
+    const obj=o||collectBackup(), name="workout-backup-"+(label||"")+obj.exportedAt+".json";
+    if(!o) store.set("wfg:lastExport",obj.exportedAt);   /* only a backup of the current data counts */
     const blob=new Blob([JSON.stringify(obj)],{type:"application/json"});
     const go=()=>{ try{ const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name; a.click(); setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },2000); }catch(e){} };
     if(navigator.share&&navigator.canShare){
@@ -1157,13 +1163,17 @@ function importBackup(text){
   /* every value must be JSON (the app only ever stores JSON); sessions go through the same gate as stored ones */
   try{ keys.forEach(k=>{ const v=JSON.parse(obj.data[k]); if(isSessionKey(k)){ const s=sanitizeSession(v,k); if(s) obj.data[k]=JSON.stringify(s); } }); }
   catch(e){ alert("That backup doesn't match this app."); return; }
-  if(!confirm("Replace all saved data on this device with this backup?")) return;
+  const merge=SYNC_ENABLED&&syncAccountBound();   /* this device belongs to a sync account: never delete or roll back account data */
+  if(!confirm(merge?"You're signed in to sync, so this backup is merged in rather than replacing anything. Workouts, history, weights and settings that are missing here are added, on this device and on your other devices. Everything already saved stays as it is. Continue?"
+    :"Replace all saved data on this device with this backup?")) return;
+  if(merge){ syncImportMerge(obj.data); render(); return; }
+  const old=[];
   try{
-    const old=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) old.push(k); }
+    for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) old.push(k); }
     keys.forEach(k=>localStorage.setItem(k,obj.data[k]));
     old.forEach(k=>{ if(!(k in obj.data)) localStorage.removeItem(k); });
   }catch(e){ alert("Couldn't import that backup."); return; }
-  if(SYNC_ENABLED) keys.concat(old).forEach(k=>syncTouch(k));   /* restored data syncs up like any local change */
+  if(SYNC_ENABLED) syncImported(keys,old.filter(k=>!(k in obj.data)));   /* restored data is old data: it never outranks the account */
   render();
 }
 window.__exportBackup=collectBackup;
@@ -1172,22 +1182,72 @@ window.__exportBackup=collectBackup;
    localStorage stays the source of truth the UI reads synchronously. Writes land in localStorage first
    (store.set/del), then syncTouch() records a per-key write time + "dirty" flag in SYNC_META and
    schedules a debounced fire-and-forget push. Pull+merge runs on load (when signed in), on sign-in,
-   on `online` and when the tab becomes visible. kv rows: last-writer-wins by write time; history:
-   union by id, never deleted. Failures are swallowed and retried; dirty flags survive reloads. */
-const SYNC_META="wfgsync:meta";   /* outside the app-key prefix: never exported, imported or synced itself */
+   on `online` and when the tab becomes visible. kv rows: last-writer-wins by write time, except that a
+   completed workout is never replaced by an in-progress copy or a deletion; history: union by id, never
+   deleted. Failures are swallowed and retried; dirty flags survive reloads.
+   Several tabs share localStorage, so sync state is never cached: it is re-read before every step,
+   written back per key in the same synchronous block (see syncMeta), and whole sync runs are serialised
+   across tabs with a Web Lock where the browser has one.
+   Clocks: write times come from the device clock, kept monotonic per device and pushed past every
+   remote write time this device has seen (m.hw, a Lamport-style high-water mark), so a device whose
+   clock runs slow still outranks anything it has already pulled. Two edits to the same key made on
+   different devices before either syncs are still decided by their (possibly skewed) clocks. */
+const SYNC_META="wfgsync:meta";   /* outside the app-key prefix (like every wfgsync:* key): never exported, imported or synced itself */
+const SYNC_PREJOIN="wfgsync:prejoin";   /* automatic backup of this device's data, taken just before its first merge with an account */
 const SYNC_HIST="wfg:history";
-const SYNC_TOKEN_KEY="sb-"+(SUPABASE_URL.replace(/^https:\/\//,"").split(".")[0]||"x")+"-auth-token";
+const SYNC_TOKEN_KEY="sb-"+(SYNC_URL.replace(/^https:\/\//,"").split(".")[0]||"x")+"-auth-token";
 const SYNC_ID_RE=/^[A-Za-z0-9_-]{1,64}$/;
+const SYNC_MAX_VALUE=200000, SYNC_MAX_ENTRY=4000;   /* same limits as the CHECK constraints in supabase/schema.sql */
+function syncOwn(o,k){ return typeof k==="string"&&Object.prototype.hasOwnProperty.call(o,k); }
 function syncIsKey(k){ return typeof k==="string"&&k.indexOf("wfg:")===0&&k.length<=200; }
 function syncObj(v){ return !!v&&typeof v==="object"&&!Array.isArray(v); }
-function syncMeta(){
-  if(!SY.meta){ let m=null; try{ m=JSON.parse(localStorage.getItem(SYNC_META)); }catch(e){}
-    if(!syncObj(m)) m={};
-    ["ts","dirty","hsync"].forEach(f=>{ if(!syncObj(m[f])) m[f]={}; });
-    SY.meta=m; }
-  return SY.meta;
+function syncParse(raw){ try{ return JSON.parse(raw); }catch(e){ return undefined; } }
+/* Per-key sync state lives in its own localStorage entry (SYNC_KMETA+key = {t: write time, d: dirty,
+   r: refused}), so tabs editing different keys never overwrite each other's flags: localStorage changes
+   reach other tabs asynchronously, and one shared blob would lose concurrent updates. SYNC_META holds the
+   account-level part (uid, email, last sync, uploaded history ids), written only by sign-in and by sync
+   runs, which are serialised across tabs. syncSaveMeta() writes only what changed since syncMeta() read it. */
+const SYNC_KMETA="wfgsync:k:", SYNC_HW="wfgsync:hw";
+function syncMetaSnap(){
+  const o={g:null,k:{},hw:0};
+  try{
+    o.g=localStorage.getItem(SYNC_META);
+    for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(typeof k==="string"&&k.indexOf(SYNC_KMETA)===0) o.k[k.slice(SYNC_KMETA.length)]=localStorage.getItem(k); }
+    const hw=Number(localStorage.getItem(SYNC_HW)); if(isFinite(hw)) o.hw=hw;
+  }catch(e){}
+  return o;
 }
-function syncSaveMeta(){ if(!SYNC_ENABLED) return; try{ localStorage.setItem(SYNC_META,JSON.stringify(syncMeta())); }catch(e){} }
+function syncMeta(){
+  const o=syncMetaSnap(); let m=syncParse(o.g);
+  if(!syncObj(m)) m={};
+  ["hsync","hrej"].forEach(f=>{ if(!syncObj(m[f])) m[f]={}; });
+  m.ts={}; m.dirty={}; m.rej={}; m.hw=o.hw;
+  Object.keys(o.k).forEach(k=>{ const e=syncParse(o.k[k]); if(!syncObj(e)) return;
+    if(typeof e.t==="number"&&isFinite(e.t)) m.ts[k]=e.t; if(e.d) m.dirty[k]=1; if(typeof e.r==="number") m.rej[k]=e.r; });
+  Object.defineProperty(m,"_o",{value:o,writable:true});
+  return m;
+}
+function syncSaveMeta(m){
+  if(!SYNC_ENABLED) return;
+  try{
+    const o=m._o||syncMetaSnap(), g={};
+    Object.keys(m).forEach(f=>{ if(f!=="ts"&&f!=="dirty"&&f!=="rej"&&f!=="hw") g[f]=m[f]; });
+    const gs=JSON.stringify(g); if(gs!==o.g) localStorage.setItem(SYNC_META,gs);
+    const nk={}, all={};
+    [m.ts,m.dirty,m.rej,o.k].forEach(x=>Object.keys(x).forEach(k=>{ all[k]=1; }));
+    Object.keys(all).forEach(k=>{
+      const e={}; if(syncOwn(m.ts,k)) e.t=m.ts[k]; if(m.dirty[k]) e.d=1; if(syncOwn(m.rej,k)) e.r=m.rej[k];
+      const v=Object.keys(e).length?JSON.stringify(e):null, was=syncOwn(o.k,k)?o.k[k]:null;
+      if(v!==was){ if(v==null) localStorage.removeItem(SYNC_KMETA+k); else localStorage.setItem(SYNC_KMETA+k,v); }
+      if(v!=null) nk[k]=v;
+    });
+    if(m.hw>o.hw) localStorage.setItem(SYNC_HW,String(m.hw));
+    m._o={g:gs,k:nk,hw:Math.max(m.hw,o.hw)};
+  }catch(e){}
+}
+/* still signed in to the same account as when an async step started (in this tab and in storage)? */
+function syncSame(uid){ return !!SY.user&&SY.user.id===uid&&syncMeta().uid===uid; }
+function syncAccountBound(){ return !!syncMeta().uid; }
 function syncNewId(){
   try{ if(crypto.randomUUID) return crypto.randomUUID(); }catch(e){}
   let b=[]; try{ b=Array.from(crypto.getRandomValues(new Uint8Array(16))); }catch(e){ for(let i=0;i<16;i++) b.push(Math.floor(Math.random()*256)); }
@@ -1197,34 +1257,59 @@ function syncHash(s,h){ for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.
 /* local write hook (called from store.set/del when SYNC_ENABLED) */
 function syncTouch(k){
   if(!SYNC_ENABLED||!syncIsKey(k)) return;
-  const m=syncMeta();
-  if(k===SYNC_HIST) syncHistIds();
-  else { m.ts[k]=Math.max(Date.now(),(m.ts[k]||0)+1); m.dirty[k]=1; }
-  syncSaveMeta(); syncSchedule();
+  if(k!==SYNC_HIST){
+    const m=syncMeta();
+    m.ts[k]=Math.max(Date.now(),(m.ts[k]||0)+1,m.hw+1); m.hw=m.ts[k]; m.dirty[k]=1; delete m.rej[k];
+    syncSaveMeta(m);
+  } else syncHistIds();
+  syncSchedule();
 }
 /* Give every history entry a stable id. Entries written before sync existed get a deterministic id
-   (content hash + occurrence #), so the same old entry on two devices / in a restored backup dedupes. */
-function syncHistIds(){
-  let h=null; try{ h=JSON.parse(localStorage.getItem(SYNC_HIST)); }catch(e){}
-  if(!Array.isArray(h)) return [];
+   (content hash + occurrence #), so the same old entry on two devices / in a restored backup dedupes.
+   Trade-off: two genuinely different pre-sync workouts with identical day, mode, date and set counts,
+   one on each device, also get the same id and merge into one entry. Entries made after sync was
+   configured get a random UUID and never collide. */
+function syncAssignIds(h){
   let changed=false; const seen={};
   h.forEach(e=>{ if(!syncObj(e)||(typeof e.id==="string"&&SYNC_ID_RE.test(e.id))) return;
     const body=JSON.stringify([e.day,e.mode,e.date,e.done,e.total]); seen[body]=(seen[body]||0)+1;
     e.id="h-"+syncHash(body,0x811c9dc5)+syncHash(body,0x01234567)+"-"+seen[body]; changed=true; });
-  if(changed){ try{ localStorage.setItem(SYNC_HIST,JSON.stringify(h)); }catch(e){} }
+  return changed;
+}
+function syncHistIds(){
+  let h=null; try{ h=JSON.parse(localStorage.getItem(SYNC_HIST)); }catch(e){}
+  if(!Array.isArray(h)) return [];
+  if(syncAssignIds(h)){ try{ localStorage.setItem(SYNC_HIST,JSON.stringify(h)); }catch(e){} }
   return h;
+}
+function syncHistPending(m,e){ return syncObj(e)&&typeof e.id==="string"&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]&&!m.hrej[e.id]&&syncValidHist(e); }
+/* the local 200-entry cap, except that entries not yet uploaded are never trimmed away */
+function syncTrimHist(h,m){
+  m=m||syncMeta(); if(h.length<=200||!m.uid) return h.slice(-200);
+  const cut=h.length-200; return h.filter((e,i)=>i>=cut||syncHistPending(m,e));
+}
+function syncHistSort(list){
+  const dt=e=>(syncObj(e)&&typeof e.date==="string")?e.date:"";
+  return list.map((e,i)=>[e,i]).sort((a,b)=>{ const x=dt(a[0]),y=dt(b[0]); return x<y?-1:x>y?1:a[1]-b[1]; }).map(p=>p[0]);
 }
 function syncLocalKeys(){ const ks=[]; try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(syncIsKey(k)) ks.push(k); } }catch(e){} return ks; }
 function syncPendingCount(){
   if(!SYNC_ENABLED) return 0;
   const m=syncMeta(); let n=Object.keys(m.dirty).length;
-  syncHistIds().forEach(e=>{ if(syncObj(e)&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]) n++; });
+  syncHistIds().forEach(e=>{ if(syncHistPending(m,e)) n++; });
+  return n;
+}
+/* items that can never be uploaded (too large, or refused by the server): kept on this device, not pending */
+function syncRejectedCount(){
+  if(!SYNC_ENABLED) return 0;
+  const m=syncMeta(); let n=Object.keys(m.rej).length;
+  syncHistIds().forEach(e=>{ if(syncObj(e)&&typeof e.id==="string"&&!m.hsync[e.id]&&(m.hrej[e.id]||!syncValidHist(e))) n++; });
   return n;
 }
 /* ---- validation of pulled data: only well-formed values for keys this app understands ---- */
 function syncOkSession(k,v){
   if(!syncObj(v)||v.key!==k||!/^[ABC]$/.test(v.day)||!Array.isArray(v.sets)||v.sets.length>40) return false;
-  if(v.mode!==undefined&&!(typeof v.mode==="string"&&MODES[v.mode]&&PLANS[v.mode])) return false;
+  if(v.mode!==undefined&&!(syncOwn(MODES,v.mode)&&syncOwn(PLANS,v.mode)&&syncOwn(PLANS[v.mode],v.day))) return false;
   if(v.date!==undefined&&typeof v.date!=="string") return false;
   const okSet=x=>syncObj(x)&&(x.d===undefined||typeof x.d==="boolean")&&(x.r===undefined||typeof x.r==="string")&&(x.w===undefined||typeof x.w==="string");
   if(!v.sets.every(a=>Array.isArray(a)&&a.length<=30&&a.every(okSet))) return false;
@@ -1235,23 +1320,71 @@ function syncOkSession(k,v){
   return true;
 }
 function syncValid(k,raw){
-  if(typeof raw!=="string"||raw.length>200000) return false;
-  let v; try{ v=JSON.parse(raw); }catch(e){ return false; }
+  if(typeof raw!=="string"||raw.length>SYNC_MAX_VALUE) return false;
+  const v=syncParse(raw); if(v===undefined) return false;
   if(k==="wfg:current") return typeof v==="string"&&v.indexOf("wfg:session:")===0;
-  if(k==="wfg:mode") return typeof v==="string"&&!!MODES[v];
+  if(k==="wfg:mode") return syncOwn(MODES,v);
   if(k==="wfg:firstStart") return typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v);
-  if(k==="wfg:last") return syncObj(v)&&/^[ABC]$/.test(v.day)&&typeof v.mode==="string"&&typeof v.date==="string"&&typeof v.done==="number"&&isFinite(v.done)&&typeof v.total==="number"&&isFinite(v.total);
+  if(k==="wfg:last") return syncObj(v)&&/^[ABC]$/.test(v.day)&&(v.mode===undefined||typeof v.mode==="string")&&typeof v.date==="string"&&typeof v.done==="number"&&isFinite(v.done)&&typeof v.total==="number"&&isFinite(v.total);   /* pre-Home/Gym entries have no mode */
   if(k==="wfg:restx") return syncObj(v)&&Object.keys(v).every(x=>typeof v[x]==="number"&&isFinite(v[x]));
   if(k.indexOf("wfg:w:")===0) return syncObj(v)&&Object.keys(v).every(x=>(typeof v[x]==="string"&&v[x].length<=12)||(typeof v[x]==="number"&&isFinite(v[x])));
   if(k.indexOf("wfg:session:")===0) return syncOkSession(k,v);
   return true;   /* other app keys (e.g. from a newer app version): valid JSON, not read by this version */
 }
-function syncValidHist(e){ if(!syncObj(e)) return false; try{ return JSON.stringify(e).length<=4000; }catch(x){ return false; } }
+function syncValidHist(e){ if(!syncObj(e)) return false; try{ return JSON.stringify(e).length<=SYNC_MAX_ENTRY; }catch(x){ return false; } }
+function syncDone(raw){ const v=raw==null?null:syncParse(raw); return syncObj(v)&&v.completed===true; }
+function syncIsFieldMap(k){ return k==="wfg:restx"||k.indexOf("wfg:w:")===0; }
+/* ---- restoring a backup ---- */
+/* signed out (device never joined an account, or left it): the restored values are old data, so they get
+   write time 0 and lose every tie against the account at the next sign-in; removed keys leave no tombstone */
+function syncImported(keys,removed){
+  const m=syncMeta();
+  keys.forEach(k=>{ if(syncIsKey(k)&&k!==SYNC_HIST){ m.ts[k]=0; m.dirty[k]=1; delete m.rej[k]; } });
+  removed.forEach(k=>{ delete m.ts[k]; delete m.dirty[k]; delete m.rej[k]; });
+  syncSaveMeta(m); syncHistIds();
+}
+/* signed in: a backup only ADDS what's missing (keys, weight/rest fields, history entries). Nothing is
+   deleted and nothing newer is overwritten, here or in the account. */
+function syncImportMerge(data){
+  const zero=[], edited=[];
+  Object.keys(data).forEach(k=>{
+    try{
+      if(!syncIsKey(k)||typeof data[k]!=="string") return;
+      const raw=data[k], cur=localStorage.getItem(k);
+      if(k===SYNC_HIST){
+        const b=syncParse(raw); if(!Array.isArray(b)) return;
+        const local=syncHistIds(), have={}; local.forEach(e=>{ if(syncObj(e)&&typeof e.id==="string") have[e.id]=1; });
+        syncAssignIds(b);
+        const add=b.filter(e=>syncObj(e)&&typeof e.id==="string"&&!have[e.id]&&(have[e.id]=1));
+        if(add.length){ localStorage.setItem(SYNC_HIST,JSON.stringify(syncHistSort(local.concat(add)))); edited.push(k); }
+        return;
+      }
+      if(!syncValid(k,raw)) return;
+      if(cur==null){ localStorage.setItem(k,raw); zero.push(k); return; }   /* write time 0: anything in the account wins */
+      if(syncIsFieldMap(k)){
+        const a=syncParse(cur), b=syncParse(raw); if(!syncObj(a)||!syncObj(b)) return;
+        let n=0; Object.keys(b).forEach(f=>{ if(!syncOwn(a,f)){ a[f]=b[f]; n++; } });
+        if(n){ localStorage.setItem(k,JSON.stringify(a)); edited.push(k); }
+      }
+    }catch(e){}
+  });
+  const m=syncMeta();
+  zero.forEach(k=>{ m.ts[k]=0; m.dirty[k]=1; });
+  syncSaveMeta(m);
+  edited.forEach(k=>syncTouch(k));
+  syncRun(true);
+}
 /* ---- client (lazy) ---- */
 function syncLoad(){
   if(!SYNC_ENABLED) return Promise.reject(new Error("sync off"));
-  if(!SY.ready) SY.ready=import(SUPABASE_JS).then(mod=>{
-    const sb=mod.createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false,storageKey:SYNC_TOKEN_KEY}});
+  if(!SY.ready) SY.ready=new Promise((res,rej)=>{
+    const el=document.createElement("script");
+    el.src=SUPABASE_JS; el.integrity=SUPABASE_JS_SRI; el.async=true;
+    el.onload=()=>{ const lib=window.supabase; if(lib&&typeof lib.createClient==="function") res(lib); else rej(new Error("sync library missing")); };
+    el.onerror=()=>{ el.remove(); rej(new Error("sync library failed to load")); };
+    document.head.appendChild(el);
+  }).then(lib=>{
+    const sb=lib.createClient(SYNC_URL,SYNC_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false,storageKey:SYNC_TOKEN_KEY}});
     SY.sb=sb;
     sb.auth.onAuthStateChange((ev,session)=>{ setTimeout(()=>syncOnAuth(ev,session),0); });   /* never await supabase calls inside the callback */
     return sb;
@@ -1260,30 +1393,49 @@ function syncLoad(){
 }
 function syncHasToken(){ try{ return localStorage.getItem(SYNC_TOKEN_KEY)!=null; }catch(e){ return false; } }
 function syncOnAuth(ev,session){
-  SY.authKnown=true;
   const u=session&&session.user;
   if(u&&typeof u.id==="string"){
-    if((SY.user&&SY.user.id===u.id)||SY.joining===u.id) return;
+    SY.authKnown=true;
+    if((SY.user&&SY.user.id===u.id)||SY.joining===u.id||SY.declined===u.id) return;   /* declined: the user just cancelled this account's sign-in */
     SY.joining=u.id; syncSignedIn(u).catch(()=>{}).then(()=>{ SY.joining=null; });
-  } else if(!u){ SY.user=null; syncBoxRender(); }
+    return;
+  }
+  /* No session at start-up but the stored session is still there: the token couldn't be refreshed right
+     now (typically offline). Keep showing the account and try again when back online / in front. */
+  if(ev==="INITIAL_SESSION"&&syncHasToken()&&syncAccountBound()){ SY.state=navigator.onLine===false?"offline":"error"; syncUI(); return; }
+  SY.authKnown=true; SY.user=null; syncBoxRender();
+}
+function syncRecover(){
+  if(!SY.sb||SY.user||!syncHasToken()) return;
+  Promise.resolve().then(()=>SY.sb.auth.getSession()).then(r=>{ const s=r&&r.data&&r.data.session; if(s&&s.user) syncOnAuth("SIGNED_IN",s); }).catch(()=>{});
 }
 async function syncSignedIn(user){
   let m=syncMeta();
-  if(m.uid&&m.uid!==user.id&&syncLocalKeys().length){
+  if(m.uid&&m.uid!==user.id){
     /* another account's data is still here (its session ended without "Sign out") */
-    if(!confirm("This device still has workout data from "+(m.email||"another account")+". Remove it from this device and load "+(user.email||"this account")+"'s data instead?")){
-      try{ await SY.sb.auth.signOut({scope:"local"}); }catch(e){}
-      syncDropToken(); SY.user=null; SY.step="email"; SY.msg="Not signed in."; syncBoxRender(); return;
+    const n=syncPendingCount(), who=m.email||"another account", me=user.email||"this account";
+    if(n||syncLocalKeys().length){
+      const q=n?"This device has "+n+" change"+(n===1?"":"s")+" from "+who+" that never reached that account. Signing in as "+me+" erases "+(n===1?"it":"them")+" for good.\n\nCancel keeps "+(n===1?"it":"them")+": sign in as "+who+" again to sync "+(n===1?"it":"them")+".\nOK erases "+(n===1?"it":"them")+" and loads "+me+"'s data."
+               :"This device still has workout data from "+who+" (already saved in that account). Remove it from this device and load "+me+"'s data instead?";
+      if(!confirm(q)){
+        SY.declined=user.id;
+        try{ await SY.sb.auth.signOut({scope:"local"}); }catch(e){}
+        syncDropToken(); SY.user=null; SY.step="email"; SY.msg="Not signed in. "+who+"'s data is still on this device."; syncBoxRender(); return;
+      }
     }
-    syncClearLocal(); m=syncMeta();
+    syncClearLocal(); m=syncMeta();   /* nothing of the previous account (write times, pending deletions) carries over */
   }
   if(m.uid!==user.id){
-    /* first sign-in on this device: everything already here gets uploaded (and merged with the account) */
-    m.uid=user.id; m.hsync={};
-    syncLocalKeys().forEach(k=>{ if(k!==SYNC_HIST){ if(!(k in m.ts)) m.ts[k]=0; m.dirty[k]=1; } });
+    /* first sign-in on this device: keep a local backup, then upload everything already here and merge it with
+       the account. Deletions made while signed out are dropped: they'd remove data this device never saw. */
+    const keys=syncLocalKeys(), ts={}, dirty={};
+    if(keys.length){ try{ localStorage.setItem(SYNC_PREJOIN,JSON.stringify(collectBackup())); }catch(e){} }
+    keys.forEach(k=>{ if(k!==SYNC_HIST){ ts[k]=m.ts[k]||0; dirty[k]=1; } });
+    Object.keys(m).forEach(f=>{ if(f!=="hw") delete m[f]; });
+    Object.assign(m,{uid:user.id,ts,dirty,hsync:{},rej:{},hrej:{},join:1});
     syncHistIds();
   }
-  m.email=typeof user.email==="string"?user.email:""; syncSaveMeta();
+  m.email=typeof user.email==="string"?user.email:""; syncSaveMeta(m);
   SY.user={id:user.id,email:m.email}; SY.step="email"; SY.msg="";
   syncBoxRender();
   return syncRun(true);
@@ -1295,101 +1447,163 @@ function syncSchedule(){
 function syncRetryLater(){
   clearTimeout(SY.retry); SY.retry=setTimeout(()=>syncRun(true),Math.min(300000,15000*Math.pow(2,SY.fails))); SY.fails=Math.min(SY.fails+1,5);
 }
+/* one sync at a time across all tabs of the app (Web Locks; plain call where unsupported) */
+function syncLocked(f){
+  try{ if(navigator.locks&&typeof navigator.locks.request==="function") return navigator.locks.request("wfg-sync",()=>f()); }catch(e){}
+  return f();
+}
 /* single-flight: full=true pulls+merges before pushing; false only pushes pending changes */
 function syncRun(full){
   if(!SYNC_ENABLED||!SY.sb||!SY.user) return Promise.resolve(false);
   SY.want=Math.max(SY.want,full?2:1);
   if(SY.busy) return SY.busy;
+  const uid=SY.user.id;
   SY.busy=(async()=>{
     await null;   /* yield first: SY.busy must be assigned before this body can finish and clear it */
     let ok=true, changed=false;
     try{
-      while(SY.want){
-        const f=SY.want===2; SY.want=0;
-        if(navigator.onLine===false) throw new Error("offline");
-        SY.state="syncing"; syncUI();
-        if(f&&await syncPull()) changed=true;
-        await syncPush();
-      }
-      const m=syncMeta(); m.last=Date.now(); syncSaveMeta();
+      await syncLocked(async()=>{
+        while(SY.want){
+          const f=SY.want===2; SY.want=0;
+          if(navigator.onLine===false) throw new Error("offline");
+          if(!syncSame(uid)) throw new Error("account changed");
+          SY.state="syncing"; syncUI();
+          if(f&&await syncPull(uid)) changed=true;
+          await syncPush(uid);
+        }
+      });
+      if(syncSame(uid)){ const m=syncMeta(); m.last=Date.now(); syncSaveMeta(m); }   /* never recreate metadata after a sign-out */
       SY.state=""; SY.fails=0; clearTimeout(SY.retry);
-    }catch(e){ ok=false; SY.want=0; SY.state=navigator.onLine===false?"offline":"error"; if(SY.user) syncRetryLater(); }
+    }catch(e){ ok=false; SY.want=0; SY.state=navigator.onLine===false?"offline":"error"; if(syncSame(uid)) syncRetryLater(); }
     SY.busy=null; syncUI();
     if(changed) syncRerender();
     return ok;
   })();
   return SY.busy;
 }
-async function syncPage(table,cols,order){
+async function syncPage(uid,table,cols,orders){
   const out=[];
   for(let from=0;from<200000;from+=1000){
-    const r=await SY.sb.from(table).select(cols).eq("user_id",SY.user.id).order(order).range(from,from+999);
+    let q=SY.sb.from(table).select(cols).eq("user_id",uid);
+    orders.forEach(o=>{ q=q.order(o); });   /* a total order, so pages never skip or repeat rows */
+    const r=await q.range(from,from+999);
     if(!r||r.error) throw (r&&r.error)||new Error("pull failed");
     const d=Array.isArray(r.data)?r.data:[]; out.push.apply(out,d); if(d.length<1000) break;
   }
   return out;
 }
-async function syncPull(){
-  const uid=SY.user.id;
-  const kv=await syncPage("wfg_kv","key,value,deleted,updated_at","key");
-  const hist=await syncPage("wfg_history","id,entry,created_at","created_at");
-  if(!SY.user||SY.user.id!==uid) throw new Error("account changed");
-  const m=syncMeta(); let changed=false;
-  kv.forEach(row=>{
-    if(!syncObj(row)) return;
-    const k=row.key; if(!syncIsKey(k)||k===SYNC_HIST) return;
-    const R=Date.parse(row.updated_at); if(!isFinite(R)) return;
-    const del=row.deleted===true;
-    let cur=null; try{ cur=localStorage.getItem(k); }catch(e){ return; }
-    if(!del&&!syncValid(k,row.value)){   /* malformed remote value: never applied; heal it from a local copy */
-      if(cur!=null){ m.ts[k]=Math.max(m.ts[k]||0,R+1); m.dirty[k]=1; } return;
+function syncSetLocal(k,v){ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k,v); }
+/* merge one pulled kv row into localStorage + meta; returns true if localStorage changed */
+function syncPullRow(m,row,join){
+  if(!syncObj(row)) return false;
+  const k=row.key; if(!syncIsKey(k)||k===SYNC_HIST) return false;
+  const R=Date.parse(row.updated_at); if(!isFinite(R)) return false;
+  m.hw=Math.max(m.hw,R);
+  const del=row.deleted===true||row.value==null, val=del?null:row.value;
+  const cur=localStorage.getItem(k), L=m.ts[k]||0, same=cur===val;
+  if(!del&&!syncValid(k,val)){
+    /* a value this version doesn't understand (corrupt, or written by a newer app version): never applied
+       here, and never "healed" on the server. Only a genuinely newer local edit goes up over it. */
+    if(cur!=null&&L>R) m.dirty[k]=1; else delete m.dirty[k];
+    return false;
+  }
+  const win=t=>{ m.ts[k]=Math.max(L,R+1,t||0); m.hw=Math.max(m.hw,m.ts[k]); m.dirty[k]=1; return false; };   /* local copy must win */
+  const take=()=>{ if(!same) syncSetLocal(k,val); m.ts[k]=R; delete m.dirty[k]; return !same; };     /* remote copy wins */
+  if(k.indexOf("wfg:session:")===0){
+    /* a completed workout always beats an in-progress copy or a deletion of the same session key (the
+       server trigger enforces the same rule), whatever the write times say */
+    const rd=syncDone(val), ld=syncDone(cur);
+    if(rd&&!ld) return take();
+    if(ld&&!rd) return win();
+  }
+  if(join&&cur!=null&&!del&&!same){
+    /* first merge of this device with the account: don't lose pre-sync data to a tie */
+    if(syncIsFieldMap(k)&&syncValid(k,cur)){
+      const a=JSON.parse(cur), b=JSON.parse(val), mg=L>R?Object.assign({},b,a):Object.assign({},a,b);
+      const eqB=Object.keys(mg).length===Object.keys(b).length&&Object.keys(mg).every(f=>syncOwn(b,f)&&b[f]===mg[f]);
+      if(eqB) return take();
+      const s=JSON.stringify(mg); if(s!==cur) syncSetLocal(k,s);
+      win(); return s!==cur;
     }
-    const L=m.ts[k]||0, same=del?cur==null:cur===row.value;
-    if(R>L||(R===L&&!same)){
-      if(!same){ try{ if(del) localStorage.removeItem(k); else localStorage.setItem(k,row.value); changed=true; }catch(e){ return; } }
-      m.ts[k]=R; delete m.dirty[k];
-    } else if(R===L) delete m.dirty[k];
-    else m.dirty[k]=1;
-  });
+    if(k==="wfg:firstStart"&&syncValid(k,cur)) return JSON.parse(cur)<JSON.parse(val)?win():take();   /* keep the earliest start */
+  }
+  if(R>L||(R===L&&!same)) return take();
+  if(R===L) delete m.dirty[k]; else m.dirty[k]=1;
+  return false;
+}
+async function syncPull(uid){
+  const kv=await syncPage(uid,"wfg_kv","key,value,deleted,updated_at",["key"]);
+  const hist=await syncPage(uid,"wfg_history","id,entry,created_at",["created_at","id"]);
+  if(!syncSame(uid)) throw new Error("account changed");
+  /* from here on everything is synchronous: fresh meta in, meta out, no other tab can interleave */
+  const m=syncMeta(), join=!!m.join; let changed=false;
+  kv.forEach(row=>{ try{ if(syncPullRow(m,row,join)) changed=true; }catch(e){} });   /* one bad row never stops the rest */
   const local=syncHistIds(), have={}, before=JSON.stringify(local);
   local.forEach(e=>{ if(syncObj(e)&&typeof e.id==="string") have[e.id]=1; });
   const add=[];
   hist.forEach(row=>{
-    if(!syncObj(row)||typeof row.id!=="string"||!SYNC_ID_RE.test(row.id)||!syncValidHist(row.entry)) return;
-    m.hsync[row.id]=1;
-    if(!have[row.id]){ have[row.id]=1; add.push(Object.assign({},row.entry,{id:row.id})); }
+    try{
+      if(!syncObj(row)||typeof row.id!=="string"||!SYNC_ID_RE.test(row.id)||!syncValidHist(row.entry)) return;
+      m.hsync[row.id]=1;
+      if(!have[row.id]){ have[row.id]=1; add.push(Object.assign({},row.entry,{id:row.id})); }
+    }catch(e){}
   });
   if(add.length){
-    const dt=e=>(syncObj(e)&&typeof e.date==="string")?e.date:"";
-    const all=local.concat(add).map((e,i)=>[e,i]);
-    all.sort((a,b)=>{ const x=dt(a[0]),y=dt(b[0]); return x<y?-1:x>y?1:a[1]-b[1]; });
-    const merged=JSON.stringify(all.map(p=>p[0]).slice(-200));   /* same 200 cap as finish(); the server keeps everything */
+    /* same 200 cap as finish() (the server keeps everything), but never drop an entry that isn't uploaded yet */
+    const merged=JSON.stringify(syncTrimHist(syncHistSort(local.concat(add)),m));
     if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){} }
   }
-  syncSaveMeta();
+  delete m.join;
+  syncSaveMeta(m);
   return changed;
 }
-async function syncPush(){
-  const uid=SY.user.id, m=syncMeta();
-  const keys=Object.keys(m.dirty).filter(k=>syncIsKey(k)&&k!==SYNC_HIST);
-  Object.keys(m.dirty).forEach(k=>{ if(!syncIsKey(k)||k===SYNC_HIST) delete m.dirty[k]; });
-  for(let i=0;i<keys.length;i+=200){
-    const part=keys.slice(i,i+200), snap={};
-    const rows=part.map(k=>{ let v=null; try{ v=localStorage.getItem(k); }catch(e){} snap[k]=m.ts[k]||0;
-      return {user_id:uid,key:k,value:v,deleted:v==null,updated_at:new Date(snap[k]).toISOString()}; });
-    const r=await SY.sb.from("wfg_kv").upsert(rows,{onConflict:"user_id,key"});
-    if(!r||r.error) throw (r&&r.error)||new Error("push failed");
-    if(!SY.user||SY.user.id!==uid) return;
-    part.forEach(k=>{ if((m.ts[k]||0)===snap[k]) delete m.dirty[k]; });
-    syncSaveMeta();
+/* the server refused these rows because of their content (constraint / bad value / too large), not a
+   network, auth or outage problem: retrying would fail forever */
+function syncRefused(r){
+  const e=r&&r.error; if(!e) return false;
+  return /^2[23][0-9A-Z]{3}$/.test(String(e.code||""))||(r.status|0)===413;
+}
+/* upsert rows; returns the ids of rows the server refused. One bad row never fails the whole batch. */
+async function syncUpsert(table,rows,opts,idOf){
+  if(!rows.length) return [];
+  const r=await SY.sb.from(table).upsert(rows,opts);
+  if(r&&!r.error) return [];
+  if(!syncRefused(r)) throw (r&&r.error)||new Error("push failed");
+  if(rows.length===1) return [idOf(rows[0])];
+  const bad=[];
+  for(const row of rows){
+    const x=await SY.sb.from(table).upsert([row],opts);
+    if(x&&!x.error) continue;
+    if(!syncRefused(x)) throw (x&&x.error)||new Error("push failed");
+    bad.push(idOf(row));
   }
-  const rows=syncHistIds().filter(e=>syncObj(e)&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]&&syncValidHist(e)).map(e=>({user_id:uid,id:e.id,entry:e}));
+  return bad;
+}
+async function syncPush(uid){
+  let m=syncMeta();
+  Object.keys(m.dirty).forEach(k=>{ if(!syncIsKey(k)||k===SYNC_HIST) delete m.dirty[k]; });
+  syncSaveMeta(m);
+  const keys=Object.keys(m.dirty);
+  for(let i=0;i<keys.length;i+=200){
+    m=syncMeta();
+    const snap={}, rows=[];
+    keys.slice(i,i+200).forEach(k=>{ if(!m.dirty[k]) return; let v=null; try{ v=localStorage.getItem(k); }catch(e){ return; }
+      snap[k]=m.ts[k]||0; rows.push({user_id:uid,key:k,value:v,deleted:v==null,updated_at:new Date(snap[k]).toISOString()}); });
+    const big=rows.filter(r=>r.value!=null&&r.value.length>SYNC_MAX_VALUE);
+    const bad=big.map(r=>r.key).concat(await syncUpsert("wfg_kv",rows.filter(r=>big.indexOf(r)<0),{onConflict:"user_id,key"},r=>r.key));
+    if(!syncSame(uid)) return;
+    m=syncMeta();
+    rows.forEach(r=>{ const k=r.key; if((m.ts[k]||0)!==snap[k]) return;   /* edited again meanwhile: stays pending */
+      delete m.dirty[k]; if(bad.indexOf(k)>=0) m.rej[k]=snap[k]; });
+    syncSaveMeta(m);
+  }
+  m=syncMeta();
+  const rows=syncHistIds().filter(e=>syncHistPending(m,e)).map(e=>({user_id:uid,id:e.id,entry:e}));
   for(let i=0;i<rows.length;i+=200){
     const part=rows.slice(i,i+200);
-    const r=await SY.sb.from("wfg_history").upsert(part,{onConflict:"user_id,id",ignoreDuplicates:true});   /* insert-only (ON CONFLICT DO NOTHING) */
-    if(!r||r.error) throw (r&&r.error)||new Error("push failed");
-    if(!SY.user||SY.user.id!==uid) return;
-    part.forEach(x=>{ m.hsync[x.id]=1; }); syncSaveMeta();
+    const bad=await syncUpsert("wfg_history",part,{onConflict:"user_id,id",ignoreDuplicates:true},x=>x.id);   /* insert-only (ON CONFLICT DO NOTHING) */
+    if(!syncSame(uid)) return;
+    m=syncMeta(); part.forEach(x=>{ if(bad.indexOf(x.id)>=0) m.hrej[x.id]=1; else m.hsync[x.id]=1; }); syncSaveMeta(m);
   }
 }
 function syncRerender(){
@@ -1398,12 +1612,12 @@ function syncRerender(){
   render();
 }
 function syncDropToken(){ try{ localStorage.removeItem(SYNC_TOKEN_KEY); localStorage.removeItem(SYNC_TOKEN_KEY+"-code-verifier"); localStorage.removeItem(SYNC_TOKEN_KEY+"-user"); }catch(e){} }
-/* Clears this person's app data from the device (every app key + sync metadata). A future
-   family-profiles feature can stash keys per profile here instead of deleting them. */
+/* Clears this person's app data from the device (every app key + sync metadata + pre-sync backup). A
+   future family-profiles feature can stash keys per profile here instead of deleting them. */
 function syncClearLocal(){
-  syncLocalKeys().forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} });
-  try{ localStorage.removeItem(SYNC_META); }catch(e){}
-  SY.meta=null;
+  const ks=syncLocalKeys();
+  try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(typeof k==="string"&&k.indexOf("wfgsync:")===0) ks.push(k); } }catch(e){}
+  ks.forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} });
 }
 async function syncSignOut(){
   if(!SYNC_ENABLED) return;
@@ -1418,11 +1632,12 @@ async function syncSignOut(){
   SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry);
   if(SY.sb){ try{ await Promise.race([SY.sb.auth.signOut({scope:"local"}),new Promise(r=>setTimeout(r,3000))]); }catch(e){} }
   syncDropToken(); syncClearLocal();
-  SY.user=null; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
+  SY.user=null; SY.authKnown=true; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
   hideRest(); stopHold(); pickMode=null;
   if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
 }
 /* ---- UI (About → Your data; only rendered when SYNC_ENABLED) ---- */
+function syncHasPrejoin(){ try{ return localStorage.getItem(SYNC_PREJOIN)!=null; }catch(e){ return false; } }
 function syncWho(){
   if(SY.user) return SY.user.email||"your account";
   if(!SY.authKnown&&syncHasToken()){ const m=syncMeta(); if(m.uid) return m.email||"your account"; }
@@ -1441,6 +1656,8 @@ function syncStatusText(){
   else if(!SY.sb) st="Connecting…";
   else if(syncPendingCount()) st="Changes waiting to sync";
   else { const m=syncMeta(); st=m.last?"Last synced "+syncWhen(m.last):"Not synced yet"; }
+  const nr=SY.user?syncRejectedCount():0;
+  if(nr) st+=" · "+nr+" item"+(nr===1?" is":"s are")+" too large to sync and stay"+(nr===1?"s":"")+" on this device only";
   return "Signed in as "+who+" · "+st;
 }
 function syncUI(){ const el=$("syncStatus"); if(el) el.textContent=syncStatusText(); }
@@ -1450,7 +1667,8 @@ function syncBoxHtml(){
   let h;
   if(syncWho()){
     h='<p class="small" id="syncStatus">'+esc(syncStatusText())+'</p>'+
-      '<p><button type="button" class="linkbtn" id="syncNowBtn">Sync now</button> <button type="button" class="linkbtn" id="signOutBtn">Sign out</button></p>';
+      '<p><button type="button" class="linkbtn" id="syncNowBtn">Sync now</button> <button type="button" class="linkbtn" id="signOutBtn">Sign out</button></p>'+
+      (syncHasPrejoin()?'<p><button type="button" class="linkbtn small" id="prejoinBtn">Download this device\'s data from before sync</button></p>':'');
   } else if(SY.step==="code"){
     h='<p class="muted small">Enter the 6-digit code emailed to '+esc(SY.email)+'.</p>'+
       '<p class="syncrow"><input id="syncCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" placeholder="123456" aria-label="6-digit code"><button type="button" class="linkbtn" id="verifyBtn">Sign in</button></p>'+
@@ -1493,7 +1711,7 @@ async function syncVerify(){
     const r=await sb.auth.verifyOtp({email:SY.email,token,type:"email"});
     if(!r||r.error||!r.data||!r.data.session) throw (r&&r.error)||new Error("verify");
     const c=$("syncCode"); if(c) c.blur();
-    syncOnAuth("SIGNED_IN",r.data.session);
+    SY.declined=null; syncOnAuth("SIGNED_IN",r.data.session);
   }catch(e){ syncMsg(syncErr(e,"That code didn't work. Check it, or send a new one.")); }
 }
 function syncWire(){
@@ -1503,16 +1721,26 @@ function syncWire(){
   on("syncBackBtn",()=>{ SY.step="email"; SY.msg=""; syncBoxRender(); });
   on("syncNowBtn",()=>{ if(!SY.sb) syncLoad().catch(()=>{}); syncRun(true); syncUI(); });
   on("signOutBtn",()=>{ syncSignOut(); });
+  on("prejoinBtn",()=>{ let o=null; try{ o=JSON.parse(localStorage.getItem(SYNC_PREJOIN)); }catch(e){} if(syncObj(o)&&syncObj(o.data)) exportBackup(o,"before-sync-"); });
   const em=$("syncEmail"); if(em) em.onkeydown=e=>{ if(e.key==="Enter") syncSendCode(); };
   const cd=$("syncCode"); if(cd) cd.onkeydown=e=>{ if(e.key==="Enter") syncVerify(); };
 }
 function syncInit(){
   if(!SYNC_ENABLED) return;
-  const resume=()=>{ if(!SY.sb){ if(syncHasToken()) syncLoad().catch(()=>{ syncUI(); }); return; } syncRun(true); };
+  const resume=()=>{ if(!SY.sb){ if(syncHasToken()) syncLoad().catch(()=>{ syncUI(); }); return; } if(!SY.user){ syncRecover(); return; } syncRun(true); };
   window.addEventListener("online",()=>{ syncUI(); resume(); });
   window.addEventListener("offline",()=>{ SY.state="offline"; syncUI(); });
-  document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&SY.sb) syncRun(true); });
-  if(syncHasToken()) syncLoad().catch(()=>{ SY.state="error"; syncUI(); });   /* supabase-js is only fetched for a signed-in device */
+  document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&SY.sb) resume(); });
+  /* another tab signed out or switched account: follow it instead of syncing under the old account */
+  window.addEventListener("storage",e=>{
+    if(e.key!==null&&e.key!==SYNC_META&&e.key!==SYNC_TOKEN_KEY&&(typeof e.key!=="string"||e.key.indexOf(SYNC_KMETA)!==0)) return;
+    if(SY.user&&syncMeta().uid!==SY.user.id){
+      SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry); SY.state=""; SY.step="email";
+      if(syncHasToken()) syncRecover();
+      syncRerender();
+    } else syncUI();
+  });
+  if(syncHasToken()) syncLoad().catch(()=>{ SY.state="error"; syncUI(); });   /* the sync library is only fetched for a signed-in device */
 }
 function viewAbout(){
   const ramp=rampActive();
