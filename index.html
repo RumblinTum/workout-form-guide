@@ -1039,7 +1039,7 @@ function viewDone(){
   app.innerHTML='<div class="wrap done"><div class="big">✅</div><h1 id="doneTitle">Day '+esc(dayLabel(last.day))+' done — '+last.done+' of '+last.total+' sets</h1>'+
     '<p class="muted">'+(last.mode?esc(MODES[last.mode])+' workout. ':'')+'Next time: Day '+esc(dayLabel(nextDay()))+'</p><div style="height:20px"></div>'+
     '<button class="btn primary" id="homeBtn" style="width:100%;max-width:360px">Back to home</button>'+
-    (backupDue()?'<div class="card" id="backupNudge" style="max-width:360px;margin:24px auto 0;text-align:left"><p class="muted small" style="margin:0 0 6px">Your workouts are saved on this device only, and a phone can clear them. A backup file keeps them safe.</p>'+
+    (backupDue()?'<div class="card" id="backupNudge" style="max-width:360px;margin:24px auto 0;text-align:left"><p class="muted small" style="margin:0 0 6px">'+(SYNC_ENABLED&&syncWho()?'Your workouts sync to your account. A backup file is an extra copy you keep yourself.':'Your workouts are saved on this device only, and a phone can clear them. A backup file keeps them safe.')+'</p>'+
       '<button type="button" class="linkbtn" id="nudgeExport">Export a backup</button> · <button type="button" class="linkbtn" id="nudgeLater">Not now</button></div>':'')+
     '<p style="margin-top:28px"><a href="#/history" id="historyLink">History</a> · <a href="#/progress" id="progressLink">Progress</a> · <a href="#/about">About the plan</a></p>'+FOOT+'</div>';
   $("homeBtn").onclick=()=>go("#/");
@@ -1249,7 +1249,7 @@ function syncSaveMeta(m){
     });
     if(m.hw>o.hw) localStorage.setItem(SYNC_HW,String(m.hw));
     m._o={g:gs,k:nk,hw:Math.max(m.hw,o.hw)};
-  }catch(e){}
+  }catch(e){ saveWarn(); }   /* a lost dirty flag would let an older remote copy overwrite this change */
 }
 /* still signed in to the same account as when an async step started (in this tab and in storage)? */
 function syncSame(uid){ return !!SY.user&&SY.user.id===uid&&syncMeta().uid===uid; }
@@ -1285,7 +1285,7 @@ function syncAssignIds(h){
 function syncHistIds(){
   let h=null; try{ h=JSON.parse(localStorage.getItem(SYNC_HIST)); }catch(e){}
   if(!Array.isArray(h)) return [];
-  if(syncAssignIds(h)){ try{ localStorage.setItem(SYNC_HIST,JSON.stringify(h)); }catch(e){} }
+  if(syncAssignIds(h)){ try{ localStorage.setItem(SYNC_HIST,JSON.stringify(h)); }catch(e){ saveWarn(); } }
   return h;
 }
 function syncHistPending(m,e){ return syncObj(e)&&typeof e.id==="string"&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]&&!m.hrej[e.id]&&syncValidHist(e); }
@@ -1319,8 +1319,12 @@ function syncOkSession(k,v){
   if(v.date!==undefined&&typeof v.date!=="string") return false;
   const okSet=x=>syncObj(x)&&(x.d===undefined||typeof x.d==="boolean")&&(x.r===undefined||typeof x.r==="string")&&(x.w===undefined||typeof x.w==="string");
   if(!v.sets.every(a=>Array.isArray(a)&&a.length<=30&&a.every(okSet))) return false;
+  /* s.ids[i] names s.sets[i] (see stampIds); same rule as sanitizeSession */
+  if(v.ids!==undefined&&!(Array.isArray(v.ids)&&v.ids.length===v.sets.length&&v.ids.every(id=>typeof id==="string"&&id.length<=64))) return false;
   if(!v.completed&&v.mode){
-    if(v.sets.length!==PLANS[v.mode][v.day].length) return false;
+    /* with ids, reconcile() keeps the sets of an exercise edited out of the plan after the plan's own */
+    const n=PLANS[v.mode][v.day].length;
+    if(Array.isArray(v.ids)?v.sets.length<n:v.sets.length!==n) return false;
     if(v.idx!==undefined&&!(Number.isInteger(v.idx)&&v.idx>=0&&v.idx<v.sets.length)) return false;
   }
   return true;
@@ -1383,7 +1387,7 @@ function syncImportMerge(data){
         let n=0; Object.keys(b).forEach(f=>{ if(!syncOwn(a,f)){ a[f]=b[f]; n++; } });
         if(n){ localStorage.setItem(k,JSON.stringify(a)); edited.push(k); }
       }
-    }catch(e){}
+    }catch(e){ saveWarn(); }
   });
   const m=syncMeta();
   zero.forEach(k=>{ m.ts[k]=0; m.dirty[k]=1; });
@@ -1509,7 +1513,7 @@ async function syncPage(uid,table,cols,orders){
   }
   return out;
 }
-function syncSetLocal(k,v){ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k,v); }
+function syncSetLocal(k,v){ try{ if(v==null) localStorage.removeItem(k); else localStorage.setItem(k,v); }catch(e){ saveWarn(); throw e; } }
 /* merge one pulled kv row into localStorage + meta; returns true if localStorage changed */
 function syncPullRow(m,row,join){
   if(!syncObj(row)) return false;
@@ -1568,7 +1572,7 @@ async function syncPull(uid){
   if(add.length){
     /* same 200 cap as finish() (the server keeps everything), but never drop an entry that isn't uploaded yet */
     const merged=JSON.stringify(syncTrimHist(syncHistSort(local.concat(add)),m));
-    if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){} }
+    if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){ saveWarn(); } }
   }
   delete m.join;
   syncSaveMeta(m);
