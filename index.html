@@ -451,7 +451,8 @@ function unwrapSess(pid,v){
   if(pid===DEFAULT_PID) return v;
   return isObj(v)&&v.pv===1&&v.profile===pid&&isObj(v.s)&&v.completed===(v.s.completed===true)?v.s:null;
 }
-/* the profile list document {v:1, list:[{id,name}], del:{pid: deletion time}}, validated; null if unusable */
+/* the profile list document {v:1, list:[{id,name,t?}], del:{pid: deletion time}}, validated; null if unusable.
+   t: when that entry's name was last written (add/rename); entries without one count as 0 */
 function profNorm(v){
   if(!isObj(v)||!Array.isArray(v.list)) return null;
   const del={};
@@ -459,7 +460,8 @@ function profNorm(v){
     .sort((a,b)=>v.del[b]-v.del[a]).slice(0,200).forEach(id=>{ del[id]=v.del[id]; });
   const seen={}, list=[];
   v.list.slice(0,500).forEach(p=>{ if(!isObj(p)||typeof p.id!=="string"||!PID_RE.test(p.id)||own(seen,p.id)||own(del,p.id)) return;
-    const name=cleanName(p.name); if(!name&&p.id!==DEFAULT_PID) return; seen[p.id]=1; list.push({id:p.id,name}); });
+    const name=cleanName(p.name); if(!name&&p.id!==DEFAULT_PID) return; seen[p.id]=1;
+    const t=p.t; list.push(typeof t==="number"&&isFinite(t)?{id:p.id,name,t}:{id:p.id,name}); });
   const mi=list.findIndex(p=>p.id===DEFAULT_PID), main=mi>=0?list.splice(mi,1)[0]:{id:DEFAULT_PID,name:""};
   if(!main.name) main.name=DEFAULT_PROFILES[0].name;
   list.unshift(main);
@@ -642,10 +644,9 @@ function histCounts(s){
 function finishedSessions(pid){
   const list=[]; pid=pid||curPid();
   try{
-    for(let i=0;i<localStorage.length;i++){
-      const k=localStorage.key(i);
-      if(isSessionKeyOf(k,pid)){ const s=loadSession(k); if(s&&s.completed) list.push(s); }
-    }
+    /* keys first: loadSession can write (stampIds -> save -> syncTouch adds wfgsync:k:* keys), which reorders key(i) */
+    const ks=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isSessionKeyOf(k,pid)) ks.push(k); }
+    ks.forEach(k=>{ const s=loadSession(k); if(s&&s.completed) list.push(s); });
   }catch(e){}
   list.sort((a,b)=>(b.completedAt||Date.parse(b.date)||0)-(a.completedAt||Date.parse(a.date)||0));
   return list;
@@ -1493,12 +1494,15 @@ function syncEntryLen(e){
 function syncValidHist(e){ if(!syncObj(e)) return false; try{ return syncEntryLen(e)<=SYNC_MAX_ENTRY; }catch(x){ return false; } }
 function syncDone(raw){ const v=raw==null?null:syncParse(raw); return syncObj(v)&&v.completed===true; }
 function syncIsFieldMap(k){ const p=keyProfile(k); return !!p&&(p.lk==="wfg:restx"||p.lk.indexOf("wfg:w:")===0); }
-/* two copies of the profile list: the newer one decides names and order, profiles only in the older one survive,
-   deletions are the union (a deleted profile never comes back) */
+/* two copies of the profile list: the newer one decides the order, profiles only in the older one survive,
+   each name comes from the copy that wrote it last (per-entry t; a tie keeps the newer copy's), so a stale
+   device's later edit can't revert a rename; deletions are the union (a deleted profile never comes back) */
+function profT(p){ return typeof p.t==="number"&&isFinite(p.t)?p.t:0; }
 function profMerge(a,b,aNewer){
   const n=aNewer?a:b, o=aNewer?b:a, del={};
   [a.del,b.del].forEach(d=>Object.keys(d).forEach(id=>{ if(!own(del,id)||d[id]>del[id]) del[id]=d[id]; }));
-  const list=n.list.slice(); o.list.forEach(p=>{ if(!list.some(q=>q.id===p.id)) list.push(p); });
+  const list=n.list.map(p=>{ const q=o.list.find(x=>x.id===p.id); return q&&profT(q)>profT(p)?q:p; });
+  o.list.forEach(p=>{ if(!list.some(q=>q.id===p.id)) list.push(p); });
   return profNorm({v:1,list,del});
 }
 /* after a pull/import: drop local data of profiles deleted elsewhere (no tombstones pushed: the deleting device did that) */
@@ -1967,12 +1971,14 @@ function viewAbout(){
 }
 
 /* ---- profile management ---- */
+/* a name write time later than every one in the list, so it wins the per-entry merge even with a skewed clock */
+function profStamp(d,p){ p.t=Math.max(Date.now(),1+d.list.reduce((m,x)=>Math.max(m,profT(x)),0)); }
 function profAdd(name){
   const n=cleanName(name), d=profDoc();
   if(!n) return "Enter a name.";
   if(d.list.length>=PROFILE_MAX) return "You can have up to "+PROFILE_MAX+" profiles.";
   if(d.list.some(p=>p.name.toLowerCase()===n.toLowerCase())) return "There's already a profile with that name.";
-  d.list.push({id:newPid(d),name:n});
+  const p={id:newPid(d),name:n}; profStamp(d,p); d.list.push(p);
   return profSave(d)?"":"Couldn't save.";
 }
 function profRename(pid,name){
@@ -1981,7 +1987,7 @@ function profRename(pid,name){
   if(!n) return "Enter a name.";
   if(d.list.some(x=>x.id!==pid&&x.name.toLowerCase()===n.toLowerCase())) return "There's already a profile with that name.";
   if(p.name===n) return "";
-  p.name=n; return profSave(d)?"":"Couldn't save.";   /* only the list changes: every key stays where it is */
+  p.name=n; profStamp(d,p); return profSave(d)?"":"Couldn't save.";   /* only the list changes: every key stays where it is */
 }
 function profPurgeHistory(dead){
   const h=store.get("wfg:history"); if(!Array.isArray(h)) return;
