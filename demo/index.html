@@ -66,6 +66,13 @@ li{margin:4px 0}
 .pill button.on{background:var(--accent);color:#fff}
 .pill.locked button:not(.on){opacity:.4;cursor:default}
 .modehint{font-size:14px;color:var(--muted);min-height:20px;margin:0 0 18px}
+.who{display:flex;gap:6px;max-width:100%;overflow-x:auto;padding:2px 2px 6px;margin:-12px 0 18px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.who button,.who a{flex:0 0 auto;min-height:40px;padding:0 14px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--ink);font-weight:600;font-size:15px;display:inline-flex;align-items:center;gap:6px;text-decoration:none;white-space:nowrap}
+.who button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.who a{color:var(--accent)}
+.who .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
+.prow .pname{font-size:18px;overflow-wrap:anywhere}
+.prow button[disabled]{opacity:.45;cursor:default}
 .start.off{background:var(--line);color:var(--muted);box-shadow:none;cursor:default}
 .pickhint{margin-top:14px;color:var(--muted);font-weight:600;font-size:16px}
 .pickhint.nudge{animation:nudge .35s;color:var(--warn)}
@@ -425,6 +432,83 @@ const store = {
   set(k,v){ if(!okKey(k)) return false; try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){ saveWarn(); return false; } if(SYNC_ENABLED) syncTouch(k); return true; },
   del(k){ if(!okKey(k)) return; try{ localStorage.removeItem(k); }catch(e){} if(SYNC_ENABLED) syncTouch(k); }
 };
+/* ============ PROFILES (several people on one device / one sync account) ============
+   The default profile ("main") keeps every key exactly as it was before profiles existed. Other profiles are
+   namespaced: wfg:p:<pid>:<rest> and wfg:session:p:<pid>:<rest>. Reserved: "p" is never a mode or a day, so
+   neither prefix can collide with a legacy key. A non-default profile's session is stored in an envelope
+   {pv:1, profile, completed, s} that older app versions reject, so it never shows up in an old tab's History.
+   Global (never namespaced): wfg:profiles (synced list), wfg:active (this device's choice, never synced),
+   wfg:history (one log, entries tagged with "profile"), wfg:lastExport, wfg:backupSnooze, wfg:rest. */
+const APP_PREFIX="wfg-demo-", SESS_PREFIX="wfg-demo-session:", PROF_PREFIX="wfg-demo-p:", PROF_SESS_PREFIX="wfg-demo-session:p:";
+const PROFILES_KEY="wfg-demo-profiles", ACTIVE_KEY="wfg-demo-active";       // list (synced) / this device's choice (local)
+const DEFAULT_PID="main", PID_RE=/^[a-z0-9]{1,12}$/, PROFILE_MAX=12, PROFILE_HARD_MAX=50, NAME_MAX=24;   /* PROFILE_MAX: Add limit; a merged list may exceed it (never silently hides anyone) up to the hard cap */
+const DEFAULT_PROFILES=[{id:"main",name:"You"},{id:"p1",name:"Partner"},{id:"p2",name:"Kid"}];
+const isObj=v=>!!v&&typeof v==="object"&&!Array.isArray(v);
+const own=(o,k)=>typeof k==="string"&&Object.prototype.hasOwnProperty.call(o,k);
+/* display names: no control, zero-width, bidi-override, variation-selector or tag characters, collapsed spaces,
+   1 to NAME_MAX code points (a one-letter name is fine) */
+function cleanName(v){
+  const t=String(v==null?"":v).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb]/g,"")
+    .replace(/[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,"").replace(/\s+/g," ").trim();
+  return Array.from(t).slice(0,NAME_MAX).join("").trim();
+}
+function pkFor(pid,k){ if(pid===DEFAULT_PID) return k;
+  return k.indexOf(SESS_PREFIX)===0 ? PROF_SESS_PREFIX+pid+":"+k.slice(SESS_PREFIX.length)
+                                    : PROF_PREFIX+pid+":"+k.slice(APP_PREFIX.length); }
+function pk(k){ return pkFor(curPid(),k); }
+/* any app key -> {pid, lk: logical key} or null (not an app key, or a bad/hostile pid). Global keys map to DEFAULT_PID. */
+function keyProfile(k){ if(typeof k!=="string"||k.indexOf(APP_PREFIX)!==0) return null;
+  const pre=k.indexOf(PROF_SESS_PREFIX)===0?PROF_SESS_PREFIX:k.indexOf(PROF_PREFIX)===0?PROF_PREFIX:null;
+  if(!pre) return {pid:DEFAULT_PID,lk:k};
+  const rest=k.slice(pre.length), i=rest.indexOf(":"), pid=i>0?rest.slice(0,i):"";
+  if(!PID_RE.test(pid)||pid===DEFAULT_PID||i===rest.length-1) return null;
+  return {pid, lk:(pre===PROF_SESS_PREFIX?SESS_PREFIX:APP_PREFIX)+rest.slice(i+1)}; }
+const isSessionKey=k=>{ const p=keyProfile(k); return !!p&&p.lk.indexOf(SESS_PREFIX)===0; };
+const isSessionKeyOf=(k,pid)=>{ const p=keyProfile(k); return !!p&&p.pid===pid&&p.lk.indexOf(SESS_PREFIX)===0; };
+function wrapSess(pid,s){ return {pv:1,profile:pid,completed:s.completed===true,s}; }
+/* the session inside a stored value, or null if the envelope doesn't belong to this key's profile */
+function unwrapSess(pid,v){
+  if(pid===DEFAULT_PID) return v;
+  return isObj(v)&&v.pv===1&&v.profile===pid&&isObj(v.s)&&v.completed===(v.s.completed===true)?v.s:null;
+}
+/* the profile list document {v:1, list:[{id,name}], del:{pid: deletion time}}, validated; null if unusable */
+function profNorm(v){
+  if(!isObj(v)||!Array.isArray(v.list)) return null;
+  const del={};
+  if(isObj(v.del)) Object.keys(v.del).filter(id=>PID_RE.test(id)&&id!==DEFAULT_PID&&typeof v.del[id]==="number"&&isFinite(v.del[id]))
+    .sort((a,b)=>v.del[b]-v.del[a]).slice(0,200).forEach(id=>{ del[id]=v.del[id]; });
+  const seen={}, list=[];
+  v.list.slice(0,500).forEach(p=>{ if(!isObj(p)||typeof p.id!=="string"||!PID_RE.test(p.id)||own(seen,p.id)||own(del,p.id)) return;
+    const name=cleanName(p.name); if(!name&&p.id!==DEFAULT_PID) return; seen[p.id]=1; list.push({id:p.id,name}); });
+  const mi=list.findIndex(p=>p.id===DEFAULT_PID), main=mi>=0?list.splice(mi,1)[0]:{id:DEFAULT_PID,name:""};
+  if(!main.name) main.name=DEFAULT_PROFILES[0].name;
+  list.unshift(main);
+  const out=list.slice(0,PROFILE_HARD_MAX);
+  /* names are unique (case-insensitive): a later duplicate (e.g. the same name added on two devices before they
+     synced) gets " 2", " 3", ... so two chips never look the same. Deterministic: every device shows the same. */
+  const used={};
+  out.forEach(p=>{ let nm=p.name, i=1;
+    while(own(used,nm.toLowerCase())){ const sfx=" "+(++i); nm=Array.from(p.name).slice(0,NAME_MAX-sfx.length).join("").trim()+sfx; }
+    used[nm.toLowerCase()]=1; p.name=nm; });
+  return {v:1,list:out,del};
+}
+/* while wfg:profiles is absent the defaults are used in memory; the key is only written on the first edit */
+function profDoc(){ return profNorm(store.get(PROFILES_KEY))||{v:1,list:DEFAULT_PROFILES.map(p=>({id:p.id,name:p.name})),del:{}}; }
+function profiles(){ return profDoc().list; }
+function profDeleted(pid){ return pid!==DEFAULT_PID&&own(profDoc().del,pid); }
+function profileName(pid){ const p=profiles().find(x=>x.id===pid); return p?p.name:""; }
+function profSave(d){ const n=profNorm(d); return !!n&&store.set(PROFILES_KEY,n); }
+/* per tab, in memory: read once at start-up; a switch in another tab never redirects this one */
+let PID=(()=>{ const v=store.get(ACTIVE_KEY); return typeof v==="string"&&PID_RE.test(v)?v:DEFAULT_PID; })();
+function curPid(){ return PID!==DEFAULT_PID&&profiles().some(p=>p.id===PID)?PID:DEFAULT_PID; }
+function setPid(pid){ PID=pid; store.set(ACTIVE_KEY,pid); }
+/* new ids: 10 random [a-z0-9] chars (seeded ids p1-p4 are shorter, so they can never collide); never reused */
+function newPid(d){
+  const A="abcdefghijklmnopqrstuvwxyz0123456789";
+  for(;;){ let b; try{ b=Array.from(crypto.getRandomValues(new Uint8Array(10))); }catch(e){ b=Array.from({length:10},()=>Math.floor(Math.random()*256)); }
+    const id=b.map(x=>A[x%36]).join("");
+    if(id!==DEFAULT_PID&&!d.list.some(p=>p.id===id)&&!own(d.del,id)) return id; }
+}
 /* a failed write (private tab, storage full or blocked) must never be silent */
 function saveWarn(){
   try{
@@ -443,20 +527,20 @@ const pad = n => String(n).padStart(2,"0");
 function today(){ const d=new Date(); return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate()); }
 function dayDiff(a,b){ const p=s=>{const [y,m,d]=s.split("-").map(Number);return Date.UTC(y,m-1,d);}; return Math.round((p(b)-p(a))/864e5); }
 /* last finished workout, validated: stored values are never trusted when rendered */
-function lastDone(){ const l=store.get("wfg-demo-last"); if(!l||typeof l!=="object"||!has(PLANS.home,l.day)) return null;
+function lastDone(){ const l=store.get(pk("wfg-demo-last")); if(!l||typeof l!=="object"||!has(PLANS.home,l.day)) return null;
   return {day:l.day, mode:has(MODES,l.mode)?l.mode:null, done:Math.round(num0(l.done)), total:Math.round(num0(l.total))}; }
 /* rotation A→B→C is shared by Home and Gym */
-function nextDay(){ const pk=store.get("wfg-demo-pick"); if(has(PLANS.home,pk)) return pk; const last=lastDone(); return last ? ({A:"B",B:"C",C:"A"})[last.day]||"A" : "A"; }
+function nextDay(){ const pk0=store.get(pk("wfg-demo-pick")); if(has(PLANS.home,pk0)) return pk0; const last=lastDone(); return last ? ({A:"B",B:"C",C:"A"})[last.day]||"A" : "A"; }
 const dayLabel=d=>({A:"1",B:"2",C:"3"})[d]||d;   /* display only; keys stay A/B/C */
 function rampActive(){ return false; } /* demo: always full sets */
 const itemsOf = s => PLANS[s.mode][s.day];
-const lastMode = () => { const m=store.get("wfg-demo-mode"); return has(MODES,m)?m:null; };
+const lastMode = () => { const m=store.get(pk("wfg-demo-mode")); return has(MODES,m)?m:null; };
 /* per-exercise rest (default from the plan; −15/+15 remembered per mode + exercise) */
-function restFor(mode,it){ const m=store.get("wfg-demo-restx")||{}, v=m[mode+":"+it.id]; return (typeof v==="number"&&v>=15&&v<=600)?v:it.rest; }
-function setRestFor(mode,id,v){ const m=store.get("wfg-demo-restx")||{}; m[mode+":"+id]=v; store.set("wfg-demo-restx",m); }
+function restFor(mode,it){ const m=store.get(pk("wfg-demo-restx"))||{}, v=m[mode+":"+it.id]; return (typeof v==="number"&&v>=15&&v<=600)?v:it.rest; }
+function setRestFor(mode,id,v){ const m=store.get(pk("wfg-demo-restx"))||{}; m[mode+":"+id]=v; store.set(pk("wfg-demo-restx"),m); }
 /* weight memory: first set's weight per exercise, Home and Gym separate */
-function weights(mode){ const w=store.get("wfg-demo-w:"+mode); return w&&typeof w==="object"?w:{}; }
-function setWeight(mode,id,v){ const w=weights(mode); if(v) w[id]=v; else delete w[id]; store.set("wfg-demo-w:"+mode,w); }
+function weights(mode){ const w=store.get(pk("wfg-demo-w:"+mode)); return w&&typeof w==="object"?w:{}; }
+function setWeight(mode,id,v){ const w=weights(mode); if(v) w[id]=v; else delete w[id]; store.set(pk("wfg-demo-w:"+mode),w); }
 function cleanWt(v){ return String(v==null?"":v).replace(",",".").replace(/[^0-9.]/g,"").replace(/(\..*)\./g,"$1").slice(0,6); }
 /* sessions saved before Home/Gym existed: map them onto the new Home plan by exercise */
 function migrate(s){
@@ -469,7 +553,6 @@ function migrate(s){
   s.mode="home"; delete s.rest; delete s.ids; s.migrated=1; save(s); return s;
 }
 if(store.get("wfg-demo-rest")!=null) store.del("wfg-demo-rest");   // old single rest setting (now per exercise)
-const isSessionKey=k=>typeof k==="string"&&k.indexOf("wfg-demo-session:")===0;
 function cleanReps(v){ if(v==null||v==="") return ""; const n=parseFloat(v); return isFinite(n)&&n>=0?String(Math.min(999,Math.round(n))):""; }
 /* The ONE gate for session data, whether read from storage or from an imported backup: every value that is
    later rendered or used as an index is forced to a known shape. Returns null when it is not a session.
@@ -502,7 +585,8 @@ function stampIds(s){
   if(ids.length&&ids.length===s.sets.length){ s.ids=ids.slice(); s.v=2; save(s,true); }   /* s was just read from s.key */
   return s;
 }
-function loadSession(k){ const s=sanitizeSession(store.get(k),k); return s?stampIds(s):null; }
+function loadSession(k){ const p=keyProfile(k); if(!p||p.lk.indexOf(SESS_PREFIX)!==0) return null;
+  const s=sanitizeSession(unwrapSess(p.pid,store.get(k)),k); return s?stampIds(s):null; }
 const blankSets=(it,ramp)=>Array.from({length: ramp?Math.min(RAMP_SETS,it.sets):it.sets},()=>({d:false,r:""}));
 /* in-progress session vs today's plan: re-align by id if the plan was edited mid-session. Nothing entered is
    dropped: an exercise no longer in the plan keeps its sets at the end, where History still shows them. */
@@ -520,21 +604,25 @@ function reconcile(s){
   if(s.idx>=items.length) s.idx=items.length-1;
   return s;
 }
-function current(){ const k=store.get("wfg-demo-current"); if(!k) return null; let s=loadSession(k); if(!s||s.completed) return null; s=migrate(s); return s?reconcile(stampIds(s)):null; }
+function current(){ const pid=curPid(), k=store.get(pk("wfg-demo-current")); if(!isSessionKeyOf(k,pid)) return null;   /* never another profile's session */ let s=loadSession(k); if(!s||s.completed) return null; s=migrate(s); return s?reconcile(stampIds(s)):null; }
 /* With sync on, another tab can sign out and wipe this device's data while this tab still holds the open
    workout in memory: only write a session that is still the open workout (or is being started now, or was
    just read from storage in the same synchronous step, as stampIds does). Returns false if nothing was written. */
-function save(s,force){ if(SYNC_ENABLED&&!force&&store.get("wfg-demo-current")!==s.key) return false; return store.set(s.key, s); }
+function save(s,force){ const p=keyProfile(s.key); if(!p||p.lk.indexOf(SESS_PREFIX)!==0) return false;
+  if(SYNC_ENABLED&&!force&&store.get(pkFor(p.pid,"wfg-demo-current"))!==s.key) return false;
+  return store.set(s.key, p.pid===DEFAULT_PID?s:wrapSess(p.pid,s)); }
 function startSession(mode){
   let s=current(); if(s) return s;
   if(!PLANS[mode]) return null;
-  if(!store.get("wfg-demo-firstStart")) store.set("wfg-demo-firstStart", today());
+  if(!store.get(pk("wfg-demo-firstStart"))) store.set(pk("wfg-demo-firstStart"), today());
   const day=nextDay(), date=today(), ramp=rampActive();
-  s={key:"wfg-demo-session:"+mode+":"+day+":"+date, v:2, mode, day, date, ramp, idx:0, startedAt:Date.now(),
+  s={key:pk("wfg-demo-session:"+mode+":"+day+":"+date), v:2, mode, day, date, ramp, idx:0, startedAt:Date.now(),
      ids:PLANS[mode][day].map(it=>it.id),
      sets:PLANS[mode][day].map(it=>blankSets(it,ramp))};
   if(!save(s,true)) return null;                        // nothing was stored: the warning banner says why
-  store.set("wfg-demo-current", s.key); store.set("wfg-demo-mode", mode);
+  store.set(pk("wfg-demo-current"), s.key); store.set(pk("wfg-demo-mode"), mode);
+  /* ask the browser not to evict this site's data (iOS Safari clears unvisited sites after 7 days) */
+  try{ const st=navigator.storage; if(st&&st.persist&&st.persisted) st.persisted().then(p=>p||st.persist()).catch(()=>{}); }catch(e){}
   return s;
 }
 /* Counted sets: a superset round (a + b) counts as ONE set. */
@@ -548,13 +636,16 @@ function planSets(mode,d,ramp){ return PLANS[mode][d].reduce((a,x)=>a+(x.ss===2?
 function rxText(it,n){ return it.repsText ? n+' sets · '+it.repsText : n+' × '+it.reps; }
 function fmtRest(sec){ return sec<120 ? sec+" s" : (sec%60 ? Math.floor(sec/60)+":"+pad(sec%60) : sec/60)+" min"; }
 function finish(s){
+  const kp=keyProfile(s&&s.key); if(!kp||kp.lk.indexOf(SESS_PREFIX)!==0) return;
+  const pid=kp.pid;   /* the session's own profile, never this tab's current choice */
   cancelRest(false);
   const c=counts(s); s.completed=true; s.completedAt=Date.now(); save(s);
-  store.set("wfg-demo-last",{day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t});
-  const h=store.get("wfg-demo-history")||[], he={day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t};
+  store.set(pkFor(pid,"wfg-demo-last"),{day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t});
+  const h=store.get("wfg-demo-history"), he={day:s.day,mode:s.mode,date:s.date,done:c.d,total:c.t}, hl=Array.isArray(h)?h:[];
+  if(pid!==DEFAULT_PID) he.profile=pid;
   if(SYNC_ENABLED) he.id=syncNewId();   /* stable id so history can be merged across devices by union */
-  h.push(he); store.set("wfg-demo-history",SYNC_ENABLED?syncTrimHist(h):h.slice(-200));
-  store.del("wfg-demo-current"); store.del("wfg-demo-pick"); pickMode=null;
+  hl.push(he); store.set("wfg-demo-history",histTrim(hl));
+  store.del(pkFor(pid,"wfg-demo-current")); store.del(pkFor(pid,"wfg-demo-pick")); pickMode=null;
   go("#/done");
 }
 /* History: ids in session-array order; falls back to the old (pre-Home/Gym) exercise order */
@@ -568,12 +659,12 @@ function histCounts(s){
     return counts(s, Array.isArray(s.ids)?s.ids.map(id=>plan.find(it=>it.id===id)||{id}):plan); }
   let d=0,t=0; (Array.isArray(s.sets)?s.sets:[]).forEach(a=>(Array.isArray(a)?a:[]).forEach(x=>{ if(!x||typeof x!=="object") return; t++; if(x.d) d++; })); return {d,t};
 }
-function finishedSessions(){
-  const list=[];
+function finishedSessions(pid){
+  const list=[]; pid=pid||curPid();
   try{
     for(let i=0;i<localStorage.length;i++){
       const k=localStorage.key(i);
-      if(isSessionKey(k)){ const s=loadSession(k); if(s&&s.completed) list.push(s); }
+      if(isSessionKeyOf(k,pid)){ const s=loadSession(k); if(s&&s.completed) list.push(s); }
     }
   }catch(e){}
   list.sort((a,b)=>(b.completedAt||Date.parse(b.date)||0)-(a.completedAt||Date.parse(a.date)||0));
@@ -918,6 +1009,25 @@ function wireModeStart(s){
     if(!cur&&!pickMode){ const h=$("pickHint"); if(h){ h.classList.remove("nudge"); void h.offsetWidth; h.classList.add("nudge"); } return; }
     unlockAudio(); if(!startSession(cur?cur.mode:pickMode)) return; pickMode=null; go("#/go"); };
 }
+/* who's training: one chip per profile (one tap switches), plus Edit */
+function profOpen(pid){ const k=store.get(pkFor(pid,"wfg-demo-current")); if(!isSessionKeyOf(k,pid)) return false; const s=loadSession(k); return !!s&&!s.completed; }
+let profGone=false;   /* this tab's profile was removed (deleted elsewhere, or dropped by a merge/import) */
+function profileRow(){
+  const act=curPid(), gone=profGone||PID!==act;
+  return (gone?'<p class="muted small" id="profGone" role="status">That profile was removed. Showing '+esc(profileName(act))+'.</p>':'')+
+    '<div class="who" id="profileRow" role="group" aria-label="Who\'s training?">'+profiles().map(p=>{
+    const on=p.id===act, open=profOpen(p.id), nm=esc(p.name), lbl=open?' title="'+nm+', workout in progress" aria-label="'+nm+', workout in progress"':'';
+    return '<button type="button" data-pid="'+esc(p.id)+'" aria-pressed="'+on+'"'+(on?' class="on"':'')+lbl+'>'+nm+(open?'<i class="dot" aria-hidden="true"></i>':'')+'</button>'; }).join("")+
+    '<a href="#/profiles" id="profilesLink">Edit</a></div>';
+}
+function switchProfile(pid){
+  if(typeof pid!=="string"||!PID_RE.test(pid)||!profiles().some(p=>p.id===pid)) return;
+  cancelRest(false);                      /* the outgoing profile's countdown is transient; its sets stay */
+  hideRest(); stopHold(); pickMode=null; profGone=false;
+  setPid(pid); render();
+}
+function wireProfileRow(){ app.querySelectorAll("[data-pid]").forEach(b=>b.onclick=()=>switchProfile(b.dataset.pid)); }
+const whoLine=()=>'<p class="muted" id="whoLine">'+esc(profileName(curPid()))+'</p>';
 function viewHome(){
   const s=current(); const day=s?s.day:nextDay();
   app.innerHTML='<div class="home">'+
@@ -925,12 +1035,12 @@ function viewHome(){
     '<p class="demo-tag">Select Home for dumbbell only workout or Gym for full gym equipment workout</p>'+
     '<p class="demo-sub">Pick a day, tap Start, and check off each set.</p>'+
     (s?'':'<div class="chooser" role="group" aria-label="Choose a day">'+["A","B","C"].map(d=>'<button data-day="'+d+'" aria-pressed="'+(d===day)+'"'+(d===day?' class="on"':'')+'>Day '+dayLabel(d)+'</button>').join("")+'</div>')+
-    modePill(s)+startBtn(s)+
+    profileRow()+modePill(s)+startBtn(s)+
     (s?'<button class="linkbtn small" id="restartBtn">Start this workout over</button>':'')+
     '<div class="links"><a href="#/history" id="historyLink">History</a> · <a href="#/progress" id="progressLink">Progress</a>'+FOOT+'</div></div>';
-  wireModeStart(s);
-  app.querySelectorAll("[data-day]").forEach(b=>b.onclick=()=>{ store.set("wfg-demo-pick",b.dataset.day); render(); });
-  if(s) $("restartBtn").onclick=()=>{ if(confirm("Clear the checked sets and start this workout over?")){ cancelRest(false); store.del(s.key); store.del("wfg-demo-current"); pickMode=null; render(); } };
+  wireModeStart(s); wireProfileRow();
+  app.querySelectorAll("[data-day]").forEach(b=>b.onclick=()=>{ store.set(pk("wfg-demo-pick"),b.dataset.day); render(); });
+  if(s) $("restartBtn").onclick=()=>{ if(confirm("Clear the checked sets and start this workout over?")){ cancelRest(false); store.del(s.key); store.del(pk("wfg-demo-current")); pickMode=null; render(); } };
 }
 
 function exBody(id,it,s,i,mode){
@@ -966,14 +1076,17 @@ function viewWorkout(){
   const s=current(); if(!s){ go("#/"); return; }
   const items=itemsOf(s); const i=Math.min(s.idx,items.length-1); const it=items[i]; const c=counts(s);
   app.innerHTML='<div class="top"><div class="top-in"><button class="x" id="homeBtn" aria-label="Home">✕</button><div class="meta">'+
-    '<div class="row"><span id="exPos">Day '+dayLabel(s.day)+' · '+MODES[s.mode]+' · '+(i+1)+' of '+items.length+'</span><span id="dayProg">'+c.d+' of '+c.t+' sets</span></div>'+
+    '<div class="row"><span id="exPos">'+esc(profileName(curPid()))+' · Day '+dayLabel(s.day)+' · '+MODES[s.mode]+' · '+(i+1)+' of '+items.length+'</span><span id="dayProg">'+c.d+' of '+c.t+' sets</span></div>'+
     '<div class="bar"><i id="dayBar" style="width:'+(c.t?c.d/c.t*100:0)+'%"></i></div></div></div></div>'+
     '<div class="ex">'+exBody(it.id,it,s,i,s.mode)+FOOT+'</div>'+
     '<div class="bottom"><div class="bottom-in"><button class="btn ghost" id="backBtn"'+(i===0?' disabled':'')+'>Back</button>'+
     '<button class="btn primary" id="nextBtn">'+(i===items.length-1?'Finish':'Next')+'</button></div></div>';
   mountFigure($("anim"),it.id);
   $("homeBtn").onclick=()=>go("#/");
-  const fresh=()=>{ const cur=current()||(SYNC_ENABLED?null:s); if(!cur) return null;   /* sync: the workout was cleared (signed out in another tab) */
+  /* still this tab's open workout? A switch or a sync-driven deletion can never redirect these sets into someone else's session */
+  const curS=()=>{ const c=current(); return c&&c.key===s.key?c:null; };
+  const fresh=()=>{ const now=current(); if(now&&now.key!==s.key) return null;
+    const cur=now||(SYNC_ENABLED?null:s); if(!cur) return null;   /* sync: the workout was cleared (signed out in another tab) */
     app.querySelectorAll("[data-reps]").forEach(inp=>{ const x=cur.sets[i]&&cur.sets[i][+inp.dataset.reps]; if(x) x.r=inp.value.slice(0,3); });
     app.querySelectorAll("[data-wt]").forEach(inp=>{ const x=cur.sets[i]&&cur.sets[i][+inp.dataset.wt]; if(!x) return; const v=cleanWt(inp.value); x.w=v; if(!+inp.dataset.wt&&v) setWeight(s.mode,it.id,v); });
     return cur; };
@@ -983,7 +1096,7 @@ function viewWorkout(){
     unlockAudio();
     app.querySelectorAll(".set input.need").forEach(n=>n.classList.remove("need"));
     const rnAll=$("repsNeed"); if(rnAll) rnAll.classList.remove("show");
-    const j=+b.dataset.set, ss=current(); if(!ss) return; const x=ss.sets[i][j];
+    const j=+b.dataset.set, ss=curS(); if(!ss){ go("#/"); return; } const x=ss.sets[i][j];
     if(x.d){ x.d=false; save(ss); cancelRest(true); return; }   // unchecking cancels its timer, no reps needed
     const repsInp=app.querySelector('[data-reps="'+j+'"]');
     const rv=((repsInp?repsInp.value:x.r)||"").trim().slice(0,3);
@@ -1014,12 +1127,12 @@ function viewWorkout(){
   });
   app.querySelectorAll("[data-reps]").forEach(inp=>inp.oninput=()=>{
     inp.classList.remove("need"); const rn=$("repsNeed"); if(rn) rn.classList.remove("show");
-    const ss=current(); if(!ss) return; ss.sets[i][+inp.dataset.reps].r=inp.value.slice(0,3); save(ss);
+    const ss=curS(); if(!ss){ go("#/"); return; } ss.sets[i][+inp.dataset.reps].r=inp.value.slice(0,3); save(ss);
   });
   /* later sets that follow this box are decided once per edit (focus→blur), from the value before the
      edit — not per keystroke, or an intermediate value ("15"→"5"→"25") would capture a drop set of 5 */
   app.querySelectorAll("[data-wt]").forEach(inp=>{ inp.onblur=()=>{ inp._fw=null; }; inp.oninput=()=>{
-    const ss=current(); if(!ss) return;
+    const ss=curS(); if(!ss){ go("#/"); return; }
     const j=+inp.dataset.wt, row=ss.sets[i], x=row&&row[j]; if(!x) return;
     if(!inp._fw){ const prev=x.w||""; inp._fw=[];
       for(let k=j+1;k<row.length;k++){
@@ -1052,11 +1165,17 @@ function wireHold(rng){
 function viewDone(){
   const last=lastDone();
   if(!last){ go("#/"); return; }
-  app.innerHTML='<div class="wrap done"><div class="big">✅</div><h1 id="doneTitle">Day '+esc(dayLabel(last.day))+' done — '+last.done+' of '+last.total+' sets</h1>'+
+  app.innerHTML='<div class="wrap done"><div class="big">✅</div><h1 id="doneTitle">'+esc(profileName(curPid()))+' · Day '+esc(dayLabel(last.day))+' done — '+last.done+' of '+last.total+' sets</h1>'+
     '<p class="muted">'+(last.mode?esc(MODES[last.mode])+' workout. ':'')+'Next time: Day '+esc(dayLabel(nextDay()))+'</p><div style="height:20px"></div>'+
     '<button class="btn primary" id="homeBtn" style="width:100%;max-width:360px">Back to home</button>'+
+    (backupDue()?'<div class="card" id="backupNudge" style="max-width:360px;margin:24px auto 0;text-align:left"><p class="muted small" style="margin:0 0 6px">'+(SYNC_ENABLED&&syncWho()?'Your workouts sync to your account. A backup file is an extra copy you keep yourself.':'Your workouts are saved on this device only, and a phone can clear them. A backup file keeps them safe.')+'</p>'+
+      '<button type="button" class="linkbtn" id="nudgeExport">Export a backup</button> · <button type="button" class="linkbtn" id="nudgeLater">Not now</button></div>':'')+
     '<p style="margin-top:28px"><a href="#/history" id="historyLink">History</a> · <a href="#/progress" id="progressLink">Progress</a> · <a href="#/about">About the plan</a></p>'+FOOT+'</div>';
   $("homeBtn").onclick=()=>go("#/");
+  if($("backupNudge")){
+    $("nudgeExport").onclick=()=>{ exportBackup(); $("backupNudge").remove(); };
+    $("nudgeLater").onclick=()=>{ store.set("wfg-demo-backupSnooze",today()); $("backupNudge").remove(); };
+  }
 }
 
 function viewProgress(){
@@ -1102,7 +1221,7 @@ function viewProgress(){
       '<h2 class="sec">Workouts</h2>'+wo+
       '<h2 class="sec">Exercises</h2>'+(exs||'<p class="muted">No completed sets yet.</p>');
   }
-  app.innerHTML='<div class="wrap prog"><p><a href="#/" id="backHome">← Home</a></p><h1>Progress</h1>'+body+FOOT+'</div>';
+  app.innerHTML='<div class="wrap prog"><p><a href="#/" id="backHome">← Home</a></p><h1>Progress</h1>'+whoLine()+body+FOOT+'</div>';
 }
 function histSets(done){
   const ws=done.map(x=>x&&x.w?String(x.w):"");
@@ -1127,7 +1246,7 @@ function viewHistory(){
         '<div class="muted small">'+c.d+' of '+c.t+' sets</div><ul class="hexlist">'+rows+'</ul></div>';
     }).join("");
   }
-  app.innerHTML='<div class="wrap"><p><a href="#/" id="backHome">← Home</a></p><h1>History</h1>'+body+FOOT+'</div>';
+  app.innerHTML='<div class="wrap"><p><a href="#/" id="backHome">← Home</a></p><h1>History</h1>'+whoLine()+body+FOOT+'</div>';
 }
 function planCards(mode){
   return '<div class="about-grid">'+Object.keys(PLANS[mode]).map(d=>{ const items=PLANS[mode][d], ss=items.find(x=>x.ss===1);
@@ -1141,12 +1260,20 @@ const BACKUP_PREFIX="wfg-demo-";
 function isAppKey(k){ return typeof k==="string"&&k.indexOf(BACKUP_PREFIX)===0&&(BACKUP_PREFIX===("wfg"+"-demo-")||k.indexOf("wfg"+"-demo-")!==0); }
 function collectBackup(){
   const data={};
-  try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) data[k]=localStorage.getItem(k); } }catch(e){}
-  return {app:"workout-form-guide",version:BACKUP_PREFIX,exportedAt:today(),data};
+  try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)&&k!==ACTIVE_KEY) data[k]=localStorage.getItem(k); } }catch(e){}
+  return {app:"workout-form-guide",version:BACKUP_PREFIX,exportedAt:today(),profiles:true,data};   /* every profile + the profile list */
+}
+/* gentle reminder on the Done screen: 2+ finished workouts and no export (or "Not now") in the last BACKUP_DAYS */
+const BACKUP_DAYS=14;
+function backupDue(){
+  const seen=[store.get("wfg-demo-lastExport"),store.get("wfg-demo-backupSnooze")].filter(v=>parseDay(v)).sort().pop();
+  if(seen&&dayDiff(seen,today())<BACKUP_DAYS) return false;
+  return profiles().reduce((n,p)=>n+finishedSessions(p.id).length,0)>=2;   /* the backup covers every profile */
 }
 function exportBackup(o,label){
   try{
     const obj=o||collectBackup(), name="workout-backup-"+(label||"")+obj.exportedAt+".json";
+    if(!o) store.set("wfg-demo-lastExport",obj.exportedAt);   /* only a backup of the current data counts */
     const blob=new Blob([JSON.stringify(obj)],{type:"application/json"});
     const go=()=>{ try{ const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name; a.click(); setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },2000); }catch(e){} };
     if(navigator.share&&navigator.canShare){
@@ -1163,22 +1290,44 @@ function importBackup(text){
   if(!obj||obj.app!=="workout-form-guide"||obj.version!==BACKUP_PREFIX||!obj.data||typeof obj.data!=="object"||Array.isArray(obj.data)){
     alert("That backup doesn't match this app."); return;
   }
-  const keys=Object.keys(obj.data);
-  if(!keys.every(k=>isAppKey(k)&&typeof obj.data[k]==="string")){ alert("That backup doesn't match this app."); return; }
+  if(!Object.keys(obj.data).every(k=>isAppKey(k)&&keyProfile(k)!==null&&typeof obj.data[k]==="string")){ alert("That backup doesn't match this app."); return; }
+  if(own(obj,"profiles")&&typeof obj.profiles!=="boolean"){ alert("That backup doesn't match this app."); return; }
+  delete obj.data[ACTIVE_KEY];   /* which profile is active is this device's choice */
+  const keys=Object.keys(obj.data), badHist=e=>isObj(e)&&own(e,"profile")&&!(typeof e.profile==="string"&&PID_RE.test(e.profile)&&e.profile!==DEFAULT_PID);
   /* every value must be JSON (the app only ever stores JSON); sessions go through the same gate as stored ones */
-  try{ keys.forEach(k=>{ const v=JSON.parse(obj.data[k]); if(isSessionKey(k)){ const s=sanitizeSession(v,k); if(s) obj.data[k]=JSON.stringify(s); } }); }
+  try{ keys.forEach(k=>{ const v=JSON.parse(obj.data[k]), p=keyProfile(k);
+    if(isSessionKey(k)){
+      const inner=unwrapSess(p.pid,v); if(p.pid!==DEFAULT_PID&&!inner) throw new Error("envelope");   /* must belong to the key's profile */
+      const s=sanitizeSession(inner,k);
+      if(s) obj.data[k]=JSON.stringify(p.pid===DEFAULT_PID?s:wrapSess(p.pid,s)); else if(p.pid!==DEFAULT_PID) throw new Error("session");
+    } else if(k===PROFILES_KEY){ const n=profNorm(v); if(n) obj.data[k]=JSON.stringify(n); else delete obj.data[k]; }
+    else if(k===SYNC_HIST&&Array.isArray(v)&&v.some(badHist)) obj.data[k]=JSON.stringify(v.filter(e=>!badHist(e)));
+  }); }
   catch(e){ alert("That backup doesn't match this app."); return; }
+  /* a new-format export says so (profiles:true), even if only the default profile has data and the list was never edited */
+  const ks=Object.keys(obj.data), withProfiles=obj.profiles===true||ks.some(k=>k===PROFILES_KEY||keyProfile(k).pid!==DEFAULT_PID);
   const merge=SYNC_ENABLED&&syncAccountBound();   /* this device belongs to a sync account: never delete or roll back account data */
   if(!confirm(merge?"You're signed in to sync, so this backup is merged in rather than replacing anything. Workouts, history, weights and settings that are missing here are added, on this device and on your other devices. Everything already saved stays as it is. Continue?"
-    :"Replace all saved data on this device with this backup?")) return;
-  if(merge){ syncImportMerge(obj.data); render(); return; }
+    :withProfiles?"Replace all saved data on this device, for all profiles, with this backup?"
+    :"This backup is from before profiles. Replace "+profileName(DEFAULT_PID)+"'s data with it? Other profiles are kept.")) return;
+  if(merge){ syncImportMerge(obj.data); profRecoverOrphans(); render(); return; }
+  /* an old-format file holds only the default profile's data: other profiles (and the list) stay */
+  /* (the combined history is never removed whole: other profiles' tagged entries stay, see below) */
+  const mine=k=>{ const p=keyProfile(k); return k!==ACTIVE_KEY&&(withProfiles||(k!==PROFILES_KEY&&k!==SYNC_HIST&&!!p&&p.pid===DEFAULT_PID)); };
   const old=[];
   try{
-    for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)) old.push(k); }
-    keys.forEach(k=>localStorage.setItem(k,obj.data[k]));
-    old.forEach(k=>{ if(!(k in obj.data)) localStorage.removeItem(k); });
+    for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(isAppKey(k)&&mine(k)) old.push(k); }
+    if(!withProfiles){   /* local tagged entries + the file's untagged ones (none if the file has no history) */
+      const fh=own(obj.data,SYNC_HIST)?JSON.parse(obj.data[SYNC_HIST]):[], lh=store.get(SYNC_HIST), tagged=e=>isObj(e)&&own(e,"profile");
+      obj.data[SYNC_HIST]=JSON.stringify(syncHistSort((Array.isArray(lh)?lh.filter(tagged):[]).concat(Array.isArray(fh)?fh.filter(e=>!tagged(e)):[])));
+      if(ks.indexOf(SYNC_HIST)<0) ks.push(SYNC_HIST);
+    }
+    ks.forEach(k=>localStorage.setItem(k,obj.data[k]));
+    old.forEach(k=>{ if(!own(obj.data,k)) localStorage.removeItem(k); });
   }catch(e){ alert("Couldn't import that backup."); return; }
-  if(SYNC_ENABLED) syncImported(keys,old.filter(k=>!(k in obj.data)));   /* restored data is old data: it never outranks the account */
+  if(SYNC_ENABLED) syncImported(ks,old.filter(k=>!own(obj.data,k)));   /* restored data is old data: it never outranks the account */
+  profRecoverOrphans();
+  if(curPid()!==PID){ PID=DEFAULT_PID; profGone=true; }
   render();
 }
 window.__exportBackup=collectBackup;
@@ -1207,7 +1356,7 @@ const SYNC_ID_RE=/^[A-Za-z0-9_-]{1,64}$/;
    this device; schema.sql also caps how many rows one account may store (wfg_cap_rows). */
 const SYNC_MAX_VALUE=200000, SYNC_MAX_ENTRY=4000;
 function syncOwn(o,k){ return typeof k==="string"&&Object.prototype.hasOwnProperty.call(o,k); }
-function syncIsKey(k){ return typeof k==="string"&&k.indexOf("wfg-demo-")===0&&k.length<=200; }
+function syncIsKey(k){ return typeof k==="string"&&k.indexOf(APP_PREFIX)===0&&k.length<=200&&k!==ACTIVE_KEY&&keyProfile(k)!==null; }   /* the active profile is per device: never synced */
 function syncObj(v){ return !!v&&typeof v==="object"&&!Array.isArray(v); }
 function syncParse(raw){ try{ return JSON.parse(raw); }catch(e){ return undefined; } }
 /* Per-key sync state lives in its own localStorage entry (SYNC_KMETA+key = {t: write time, d: dirty,
@@ -1270,7 +1419,7 @@ function syncTouch(k){
     m.ts[k]=Math.max(Date.now(),(m.ts[k]||0)+1,m.hw+1); m.hw=m.ts[k]; m.dirty[k]=1; delete m.rej[k];
     syncSaveMeta(m);
   } else syncHistIds();
-  syncSchedule();
+  syncSchedule();   /* a pending list edit turns this into a full sync: see syncRun */
 }
 /* Give every history entry a stable id. Entries written before sync existed get a deterministic id
    (content hash + occurrence #), so the same old entry on two devices / in a restored backup dedupes.
@@ -1280,7 +1429,7 @@ function syncTouch(k){
 function syncAssignIds(h){
   let changed=false; const seen={};
   h.forEach(e=>{ if(!syncObj(e)||(typeof e.id==="string"&&SYNC_ID_RE.test(e.id))) return;
-    const body=JSON.stringify([e.day,e.mode,e.date,e.done,e.total]); seen[body]=(seen[body]||0)+1;
+    const body=JSON.stringify([e.day,e.mode,e.date,e.done,e.total].concat(e.profile?[e.profile]:[])); seen[body]=(seen[body]||0)+1;   /* default-profile ids unchanged */
     e.id="h-"+syncHash(body,0x811c9dc5)+syncHash(body,0x01234567)+"-"+seen[body]; changed=true; });
   return changed;
 }
@@ -1291,10 +1440,13 @@ function syncHistIds(){
   return h;
 }
 function syncHistPending(m,e){ return syncObj(e)&&typeof e.id==="string"&&SYNC_ID_RE.test(e.id)&&!m.hsync[e.id]&&!m.hrej[e.id]&&syncValidHist(e); }
-/* the local 200-entry cap, except that entries not yet uploaded are never trimmed away */
-function syncTrimHist(h,m){
-  m=m||syncMeta(); if(h.length<=200||!m.uid) return h.slice(-200);
-  const cut=h.length-200; return h.filter((e,i)=>i>=cut||syncHistPending(m,e));
+/* the local cap: the last 200 entries per profile, except that entries not yet uploaded are never trimmed away */
+function histTrim(h,m){
+  if(h.length<=200) return h;
+  const sy=SYNC_ENABLED&&(m=m||syncMeta()).uid, cnt=new Map(), keep=[];
+  for(let i=h.length-1;i>=0;i--){ const e=h[i], p=isObj(e)&&typeof e.profile==="string"?e.profile:DEFAULT_PID, n=(cnt.get(p)||0)+1;
+    cnt.set(p,n); keep[i]=n<=200||(sy&&syncHistPending(m,e)); }
+  return h.filter((e,i)=>keep[i]);
 }
 function syncHistSort(list){
   const dt=e=>(syncObj(e)&&typeof e.date==="string")?e.date:"";
@@ -1333,14 +1485,20 @@ function syncOkSession(k,v){
 }
 function syncValid(k,raw){
   if(typeof raw!=="string"||raw.length>SYNC_MAX_VALUE) return false;
+  const p=keyProfile(k); if(!p||profDeleted(p.pid)) return false;   /* hostile pid, or a deleted profile: never applied */
   const v=syncParse(raw); if(v===undefined) return false;
-  if(k==="wfg-demo-current") return typeof v==="string"&&v.indexOf("wfg-demo-session:")===0;
+  if(k===PROFILES_KEY) return profNorm(v)!==null;
+  k=p.lk;   /* the rules below are per logical key, the same for every profile */
+  if(k==="wfg-demo-current") return isSessionKeyOf(v,p.pid);
   if(k==="wfg-demo-mode") return syncOwn(MODES,v);
   if(k==="wfg-demo-firstStart") return typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v);
   if(k==="wfg-demo-last") return syncObj(v)&&/^[ABC]$/.test(v.day)&&(v.mode===undefined||typeof v.mode==="string")&&typeof v.date==="string"&&typeof v.done==="number"&&isFinite(v.done)&&typeof v.total==="number"&&isFinite(v.total);   /* pre-Home/Gym entries have no mode */
   if(k==="wfg-demo-restx") return syncObj(v)&&Object.keys(v).every(x=>typeof v[x]==="number"&&isFinite(v[x]));
   if(k.indexOf("wfg-demo-w:")===0) return syncObj(v)&&Object.keys(v).every(x=>(typeof v[x]==="string"&&v[x].length<=12)||(typeof v[x]==="number"&&isFinite(v[x])));
-  if(k.indexOf("wfg-demo-session:")===0) return syncOkSession(k,v);
+  if(k.indexOf("wfg-demo-session:")===0){
+    if(p.pid===DEFAULT_PID) return syncOkSession(k,v);
+    const inner=unwrapSess(p.pid,v); return !!inner&&syncOkSession(pkFor(p.pid,k),inner);   /* envelope: inner key must be the storage key */
+  }
   return true;   /* other app keys (e.g. from a newer app version): valid JSON, not read by this version */
 }
 /* length of the entry as Postgres measures length(entry::text): jsonb's text form is JSON.stringify's plus a
@@ -1352,7 +1510,22 @@ function syncEntryLen(e){
 }
 function syncValidHist(e){ if(!syncObj(e)) return false; try{ return syncEntryLen(e)<=SYNC_MAX_ENTRY; }catch(x){ return false; } }
 function syncDone(raw){ const v=raw==null?null:syncParse(raw); return syncObj(v)&&v.completed===true; }
-function syncIsFieldMap(k){ return k==="wfg-demo-restx"||k.indexOf("wfg-demo-w:")===0; }
+function syncIsFieldMap(k){ const p=keyProfile(k); return !!p&&(p.lk==="wfg-demo-restx"||p.lk.indexOf("wfg-demo-w:")===0); }
+/* two copies of the profile list: the newer one decides names and order, profiles only in the older one survive,
+   deletions are the union (a deleted profile never comes back) */
+function profMerge(a,b,aNewer){
+  const n=aNewer?a:b, o=aNewer?b:a, del={};
+  [a.del,b.del].forEach(d=>Object.keys(d).forEach(id=>{ if(!own(del,id)||d[id]>del[id]) del[id]=d[id]; }));
+  const list=n.list.slice(); o.list.forEach(p=>{ if(!list.some(q=>q.id===p.id)) list.push(p); });
+  return profNorm({v:1,list,del});
+}
+/* after a pull/import: drop local data of profiles deleted elsewhere (no tombstones pushed: the deleting device did that) */
+function syncPurgeDeleted(m){
+  const del=profDoc().del, dead=pid=>own(del,pid); let ch=false;
+  try{ const ks=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i), p=keyProfile(k); if(p&&dead(p.pid)) ks.push(k); }
+    ks.forEach(k=>{ localStorage.removeItem(k); delete m.dirty[k]; delete m.ts[k]; delete m.rej[k]; ch=true; }); }catch(e){}
+  return ch;
+}
 /* ---- restoring a backup ---- */
 /* signed out (device never joined an account, or left it): the restored values are old data, so they get
    write time 0 and lose every tie against the account at the next sign-in; removed keys leave no tombstone */
@@ -1375,12 +1548,18 @@ function syncImportMerge(data){
         const local=syncHistIds(), have={}; local.forEach(e=>{ if(syncObj(e)&&typeof e.id==="string") have[e.id]=1; });
         syncAssignIds(b);
         const add=b.filter(e=>syncObj(e)&&typeof e.id==="string"&&!have[e.id]&&(have[e.id]=1));
-        if(add.length){ localStorage.setItem(SYNC_HIST,JSON.stringify(syncHistSort(local.concat(add)))); edited.push(k); }
+        const ok=e=>!(own(e,"profile")&&!(typeof e.profile==="string"&&PID_RE.test(e.profile)&&e.profile!==DEFAULT_PID&&!profDeleted(e.profile)));
+        if(add.length){ localStorage.setItem(SYNC_HIST,JSON.stringify(syncHistSort(local.concat(add.filter(ok))))); edited.push(k); }
         return;
       }
       if(!syncValid(k,raw)) return;
       if(cur==null){ localStorage.setItem(k,raw); zero.push(k); return; }   /* write time 0: anything in the account wins */
-      if(k.indexOf("wfg-demo-session:")===0){   /* a completed workout always beats an in-progress copy of it */
+      if(k===PROFILES_KEY){   /* same merge as a pull, the local list winning names and order */
+        const a=profNorm(syncParse(cur)), b=profNorm(syncParse(raw)); if(!b) return;
+        const mg=JSON.stringify(a?profMerge(a,b,true):b); if(mg!==cur){ localStorage.setItem(k,mg); edited.push(k); }
+        return;
+      }
+      if(isSessionKey(k)){   /* a completed workout always beats an in-progress copy of it */
         if(syncDone(raw)&&!syncDone(cur)){ localStorage.setItem(k,raw); edited.push(k); }
         return;
       }
@@ -1393,7 +1572,7 @@ function syncImportMerge(data){
   });
   const m=syncMeta();
   zero.forEach(k=>{ m.ts[k]=0; m.dirty[k]=1; });
-  syncSaveMeta(m);
+  syncPurgeDeleted(m); syncSaveMeta(m);
   edited.forEach(k=>syncTouch(k));
   syncRun(true);
 }
@@ -1475,7 +1654,9 @@ function syncLocked(f){
   try{ if(navigator.locks&&typeof navigator.locks.request==="function") return navigator.locks.request("wfg-sync",()=>f()); }catch(e){}
   return f();
 }
-/* single-flight: full=true pulls+merges before pushing; false only pushes pending changes */
+/* single-flight: full=true pulls+merges before pushing; false only pushes pending changes. A pending edit of the
+   profile list (wfg:profiles) always makes the pass full: the list is never pushed without first pulling and merging
+   the server copy under the same lock, so a stale device can't overwrite deletions (del) or profiles added elsewhere. */
 function syncRun(full){
   if(!SYNC_ENABLED||!SY.sb||!SY.user) return Promise.resolve(false);
   SY.want=Math.max(SY.want,full?2:1);
@@ -1487,7 +1668,7 @@ function syncRun(full){
     try{
       await syncLocked(async()=>{
         while(SY.want){
-          const f=SY.want===2; SY.want=0;
+          const f=SY.want===2||!!syncMeta().dirty[PROFILES_KEY]; SY.want=0;
           if(navigator.onLine===false) throw new Error("offline");
           if(!syncSame(uid)) throw new Error("account changed");
           SY.state="syncing"; syncUI();
@@ -1522,6 +1703,7 @@ function syncPullRow(m,row,join){
   const k=row.key; if(!syncIsKey(k)||k===SYNC_HIST) return false;
   const R=Date.parse(row.updated_at); if(!isFinite(R)) return false;
   m.hw=Math.max(m.hw,R);
+  if(profDeleted(keyProfile(k).pid)) return false;   /* a deleted profile's rows (e.g. completed workouts the server keeps); pending local deletions still go up */
   const del=row.deleted===true||row.value==null, val=del?null:row.value;
   const cur=localStorage.getItem(k), L=m.ts[k]||0, same=cur===val;
   if(!del&&!syncValid(k,val)){
@@ -1532,6 +1714,15 @@ function syncPullRow(m,row,join){
   }
   const win=t=>{ m.ts[k]=Math.max(L,R+1,t||0); m.hw=Math.max(m.hw,m.ts[k]); m.dirty[k]=1; return false; };   /* local copy must win */
   const take=()=>{ if(!same) syncSetLocal(k,val); if(val==null) delete m.ts[k]; else m.ts[k]=R; delete m.dirty[k]; return !same; };     /* remote copy wins (a deletion leaves no per-key entry: m.hw already outranks R) */
+  if(k===PROFILES_KEY&&del) return profNorm(syncParse(cur))?win():false;   /* the list is never deleted by design: a remote tombstone is ignored and a valid local list goes back up */
+  if(k===PROFILES_KEY){
+    const a=profNorm(syncParse(cur)), b=profNorm(syncParse(val));
+    if(!a) return take();
+    const mg=JSON.stringify(profMerge(a,b,L>R));
+    if(mg===JSON.stringify(b)) return take();
+    if(mg!==cur) syncSetLocal(k,mg);
+    win(); return mg!==cur;   /* the merge goes up, so both devices converge */
+  }
   if(k.indexOf("wfg-demo-session:")===0){
     /* a completed workout always beats an in-progress copy or a deletion of the same session key (the
        server trigger enforces the same rule), whatever the write times say */
@@ -1548,7 +1739,7 @@ function syncPullRow(m,row,join){
       const s=JSON.stringify(mg); if(s!==cur) syncSetLocal(k,s);
       win(); return s!==cur;
     }
-    if(k==="wfg-demo-firstStart"&&syncValid(k,cur)) return JSON.parse(cur)<JSON.parse(val)?win():take();   /* keep the earliest start */
+    if(keyProfile(k).lk==="wfg-demo-firstStart"&&syncValid(k,cur)) return JSON.parse(cur)<JSON.parse(val)?win():take();   /* keep the earliest start */
   }
   if(R>L||(R===L&&!same)) return take();
   if(R===L) delete m.dirty[k]; else m.dirty[k]=1;
@@ -1560,24 +1751,28 @@ async function syncPull(uid){
   if(!syncSame(uid)) throw new Error("account changed");
   /* from here on everything is synchronous: fresh meta in, meta out, no other tab can interleave */
   const m=syncMeta(), join=!!m.join; let changed=false;
+  /* the profile list first (rows arrive ordered by key, and wfg:p:… sorts before it): deletions must be known before any profile row */
+  kv.sort((x,y)=>(syncObj(y)&&y.key===PROFILES_KEY)-(syncObj(x)&&x.key===PROFILES_KEY));
   kv.forEach(row=>{ try{ if(syncPullRow(m,row,join)) changed=true; }catch(e){} });   /* one bad row never stops the rest */
-  const local=syncHistIds(), have={}, before=JSON.stringify(local);
+  if(syncPurgeDeleted(m)) changed=true;
+  const dead=e=>syncObj(e)&&syncOwn(e,"profile")&&!(typeof e.profile==="string"&&PID_RE.test(e.profile)&&e.profile!==DEFAULT_PID&&!profDeleted(e.profile));
+  let local=syncHistIds(); const before=JSON.stringify(local), have={};
+  if(local.some(dead)) local=local.filter(e=>!dead(e));
   local.forEach(e=>{ if(syncObj(e)&&typeof e.id==="string") have[e.id]=1; });
   const add=[];
   hist.forEach(row=>{
     try{
       if(!syncObj(row)||typeof row.id!=="string"||!SYNC_ID_RE.test(row.id)||!syncValidHist(row.entry)) return;
       m.hsync[row.id]=1;
-      if(!have[row.id]){ have[row.id]=1; add.push(Object.assign({},row.entry,{id:row.id})); }
+      if(dead(row.entry)) return;   /* bad profile tag, or a deleted profile: never applied, never retried */
+      if(!syncOwn(have,row.id)){ have[row.id]=1; add.push(Object.assign({},row.entry,{id:row.id})); }
     }catch(e){}
   });
-  if(add.length){
-    /* same 200 cap as finish() (the server keeps everything), but never drop an entry that isn't uploaded yet */
-    const merged=JSON.stringify(syncTrimHist(syncHistSort(local.concat(add)),m));
-    if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){ saveWarn(); } }
-  }
+  const merged=JSON.stringify(add.length?histTrim(syncHistSort(local.concat(add)),m):local);   /* same cap as finish() (the server keeps everything) */
+  if(merged!==before){ try{ localStorage.setItem(SYNC_HIST,merged); changed=true; }catch(e){ saveWarn(); } }
   delete m.join;
   syncSaveMeta(m);
+  if(profRecoverOrphans()) changed=true;
   return changed;
 }
 /* the server refused these rows because of their content (constraint / bad value / too large), not a
@@ -1639,7 +1834,8 @@ function syncDropToken(){ try{ localStorage.removeItem(SYNC_TOKEN_KEY); localSto
 /* Clears this person's app data from the device (every app key + sync metadata + pre-sync backup). A
    future family-profiles feature can stash keys per profile here instead of deleting them. */
 function syncClearLocal(){
-  const ks=syncLocalKeys();
+  const ks=[];
+  try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(typeof k==="string"&&k.indexOf(APP_PREFIX)===0) ks.push(k); } }catch(e){}   /* every profile, wfg:active, bad keys too */
   try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(typeof k==="string"&&k.indexOf("wfgsync:")===0) ks.push(k); } }catch(e){}
   ks.forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} });
 }
@@ -1657,7 +1853,7 @@ async function syncSignOut(){
   if(SY.sb){ try{ await Promise.race([SY.sb.auth.signOut({scope:"local"}),new Promise(r=>setTimeout(r,3000))]); }catch(e){} }
   syncDropToken(); syncClearLocal();
   SY.user=null; SY.seen=null; SY.authKnown=true; SY.step="email"; SY.email=""; SY.msg="Signed out. This device's workout data was cleared.";
-  hideRest(); stopHold(); pickMode=null;
+  hideRest(); stopHold(); pickMode=null; PID=DEFAULT_PID;
   if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
 }
 /* ---- UI (About → Your data; only rendered when SYNC_ENABLED) ---- */
@@ -1765,7 +1961,7 @@ function syncInit(){
       /* The device's data was cleared or now belongs to another account. Drop everything this tab holds
          from before (open workout, rest timer, hold, half-made choices) so none of it is written back. */
       SY.user=null; clearTimeout(SY.timer); clearTimeout(SY.retry); SY.state=""; SY.step="email"; SY.msg="";
-      hideRest(); stopHold(); pickMode=null;
+      hideRest(); stopHold(); pickMode=null; PID=DEFAULT_PID;
       if(syncHasToken()) syncRecover();
       if(location.hash&&location.hash!=="#/"&&location.hash!=="#/about") location.hash="#/"; else render();
     } else syncUI();
@@ -1774,18 +1970,81 @@ function syncInit(){
 }
 function viewAbout(){
   const ramp=rampActive();
-  app.innerHTML='<div class="wrap about"><p><a href="#/" id="backHome">← Home</a></p><h1>About the plan</h1>'+
+  app.innerHTML='<div class="wrap about"><p><a href="#/" id="backHome">← Home</a></p><h1>About the plan</h1>'+whoLine()+
     '<p class="muted">3-day full-body plan with a Home version and a Gym version. Pick Home or Gym on the home screen; the day rotates 1 → 2 → 3 either way. Tap any exercise to see its form guide.'+(ramp?' <b>You are in weeks 1–2: 2 sets of everything.</b>':'')+'</p>'+
     '<div class="card"><h2>Rules</h2><ul>'+RULES.map(r=>'<li>'+esc(r)+'</li>').join("")+'</ul></div>'+
     '<h2 class="sec" id="homePlan">At home</h2><p class="muted small">'+esc(EQUIP)+'</p>'+planCards("home")+
     '<h2 class="sec" id="gymPlan">Gym</h2>'+planCards("gym")+
-    '<div class="card"><h2>Your data</h2><p class="muted small">'+(SYNC_ENABLED&&syncWho()?'Saved on this device and synced to your account.':'Saved on this device only.')+'</p>'+
+    '<div class="card"><h2>Your data</h2><p class="muted small">'+(SYNC_ENABLED&&syncWho()?'Saved on this device and synced to your account.':'Saved on this device only.')+' Export includes every profile.</p>'+
     '<p><button type="button" class="linkbtn" id="exportBtn">Export my data</button></p>'+
     '<p><label class="linkbtn">Import<input type="file" id="importFile" accept="application/json,.json" hidden></label></p>'+syncBoxHtml()+'</div>'+
     FOOT+'</div>';
   $("exportBtn").onclick=()=>exportBackup();
   $("importFile").onchange=e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=""; if(!f) return; f.text().then(importBackup).catch(()=>alert("Couldn't read that file.")); };
   if(SYNC_ENABLED) syncWire();
+}
+
+/* ---- profile management ---- */
+function profAdd(name){
+  const n=cleanName(name), d=profDoc();
+  if(!n) return "Enter a name.";
+  if(d.list.length>=PROFILE_MAX) return "You can have up to "+PROFILE_MAX+" profiles.";
+  if(d.list.some(p=>p.name.toLowerCase()===n.toLowerCase())) return "There's already a profile with that name.";
+  d.list.push({id:newPid(d),name:n});
+  return profSave(d)?"":"Couldn't save.";
+}
+function profRename(pid,name){
+  const n=cleanName(name), d=profDoc(), p=d.list.find(x=>x.id===pid);
+  if(!p) return "That profile no longer exists.";
+  if(!n) return "Enter a name.";
+  if(d.list.some(x=>x.id!==pid&&x.name.toLowerCase()===n.toLowerCase())) return "There's already a profile with that name.";
+  if(p.name===n) return "";
+  p.name=n; return profSave(d)?"":"Couldn't save.";   /* only the list changes: every key stays where it is */
+}
+function profPurgeHistory(dead){
+  const h=store.get("wfg-demo-history"); if(!Array.isArray(h)) return;
+  const k=h.filter(e=>!(isObj(e)&&typeof e.profile==="string"&&dead(e.profile)));
+  if(k.length!==h.length) store.set("wfg-demo-history",k);
+}
+function profDelete(pid){
+  if(pid===DEFAULT_PID||pid===curPid()) return "Switch to someone else to delete this profile.";
+  const d=profDoc(); if(!d.list.some(p=>p.id===pid)) return "";
+  d.del[pid]=Date.now(); d.list=d.list.filter(p=>p.id!==pid);
+  if(!profSave(d)) return "Couldn't save.";
+  const ks=[]; try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i), p=keyProfile(k); if(p&&p.pid===pid) ks.push(k); } }catch(e){}
+  ks.forEach(k=>store.del(k));            /* signed in: these go up as deletions (completed workouts stay on the server, ignored by every client) */
+  profPurgeHistory(x=>x===pid);
+  return "";
+}
+/* data of a valid pid that is neither listed nor deleted (e.g. pulled before its list entry): show it, never lose it */
+function profRecoverOrphans(){
+  const d=profDoc(), found=[];
+  try{ for(let i=0;i<localStorage.length;i++){ const p=keyProfile(localStorage.key(i));
+    if(p&&p.pid!==DEFAULT_PID&&!own(d.del,p.pid)&&!d.list.some(x=>x.id===p.pid)&&found.indexOf(p.pid)<0) found.push(p.pid); } }catch(e){}
+  if(!found.length) return false;
+  let n=d.list.length;
+  found.forEach(pid=>{ if(d.list.length>=PROFILE_HARD_MAX) return; let nm; do{ nm="Profile "+(++n); }while(d.list.some(x=>x.name===nm)); d.list.push({id:pid,name:nm}); });
+  return profSave(d);
+}
+function viewProfiles(){
+  const list=profiles(), act=curPid();
+  app.innerHTML='<div class="wrap profs"><p><a href="#/" id="backHome">← Home</a></p><h1>Profiles</h1>'+
+    '<p class="muted small">Everyone gets their own workouts, weights, history and progress. Tap a name on the home screen to switch.</p>'+
+    list.map(p=>{ const nm=esc(p.name), id=esc(p.id);
+      return '<div class="card prow" data-row="'+id+'"><div><b class="pname">'+nm+'</b>'+(p.id===act?' <span class="muted small">· active</span>':'')+'</div>'+
+        '<p class="syncrow"><input type="text" maxlength="'+NAME_MAX+'" autocomplete="off" data-name="'+id+'" value="'+nm+'" aria-label="Rename '+nm+'"><button type="button" class="linkbtn" data-rename="'+id+'">Save</button></p>'+
+        (p.id===DEFAULT_PID?'':'<p><button type="button" class="linkbtn" data-del="'+id+'"'+(p.id===act?' disabled aria-describedby="delHint-'+id+'"':'')+'>Delete</button>'+
+          (p.id===act?' <span class="muted small" id="delHint-'+id+'">Switch to someone else to delete this profile</span>':'')+'</p>')+'</div>'; }).join("")+
+    '<div class="card"><h2>Add profile</h2>'+(list.length<PROFILE_MAX?'<p class="syncrow"><input type="text" id="newName" maxlength="'+NAME_MAX+'" autocomplete="off" placeholder="Name" aria-label="New profile name"><button type="button" class="linkbtn" id="addBtn">Add</button></p>'
+      :'<p class="muted small">You can have up to '+PROFILE_MAX+' profiles.</p>')+'</div>'+
+    '<p class="small" id="profMsg" role="status"></p>'+FOOT+'</div>';
+  const msg=t=>{ if(t){ const el=$("profMsg"); if(el) el.textContent=t; } else render(); };
+  const add=$("addBtn"); if(add){ add.onclick=()=>msg(profAdd($("newName").value)); $("newName").onkeydown=e=>{ if(e.key==="Enter") add.onclick(); }; }
+  app.querySelectorAll("[data-rename]").forEach(b=>b.onclick=()=>{ const inp=app.querySelector('[data-name="'+b.dataset.rename+'"]'); msg(profRename(b.dataset.rename,inp?inp.value:"")); });
+  app.querySelectorAll("[data-name]").forEach(inp=>inp.onkeydown=e=>{ if(e.key==="Enter") msg(profRename(inp.dataset.name,inp.value)); });
+  app.querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>{ const pid=b.dataset.del, nm=profileName(pid); if(!nm||b.disabled) return;
+    if(!confirm("Delete "+nm+" and all of "+nm+"'s workouts, weights and history on this device and every synced device? This can't be undone. Export a backup first if you might want them. Copies already saved to your sync account stay there but are never shown again.")) return;
+    msg(profDelete(pid)); });
 }
 
 function viewExercise(ref){
@@ -1806,6 +2065,7 @@ function renderView(){
   else if(h==="#/about") viewAbout();
   else if(h==="#/history") viewHistory();
   else if(h==="#/progress") viewProgress();
+  else if(h==="#/profiles") viewProfiles();
   else if(h.startsWith("#/ex/")){ let ref=""; try{ ref=decodeURIComponent(h.slice(5)); }catch(e){} viewExercise(ref); }
   else { animState=null; viewHome(); }
   if(!h.startsWith("#/go")&&!h.startsWith("#/ex")) animState=animState&&animState.svg.isConnected?animState:null;
@@ -1824,14 +2084,24 @@ function renderError(err){
   const home=()=>{ if((location.hash||"#/")==="#/") location.reload(); else location.hash="#/"; };
   $("errHome").onclick=home;
   $("errExport").onclick=()=>exportBackup();
-  $("errReset").onclick=()=>{ if(confirm("Leave the workout in progress? Your saved data is kept.")){ store.del("wfg-demo-current"); home(); } };
+  $("errReset").onclick=()=>{ if(confirm("Leave the workout in progress? Your saved data is kept.")){ store.del(pk("wfg-demo-current")); home(); } };
 }
 function render(){ try{ renderView(); }catch(e){ renderError(e); } }
 window.addEventListener("hashchange",()=>{ render(); window.scrollTo(0,0); });
-try{ finishedSessions(); }catch(e){}   // one-time on load: stamp exercise ids into sessions saved before ids existed
 $("resetDemo").onclick=()=>{ hideRest(); stopHold();
   try{ const ks=[]; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(okKey(k)) ks.push(k); } ks.forEach(k=>localStorage.removeItem(k)); }catch(e){}
   if(location.hash&&location.hash!=="#/") location.hash="#/"; else render(); window.scrollTo(0,0); };
+/* the profile list changed in another tab: follow it. The active profile itself is per tab and is never followed. */
+window.addEventListener("storage",e=>{
+  if(e.key!==PROFILES_KEY) return;
+  const h=location.hash||"#/";
+  if(PID!==DEFAULT_PID&&curPid()===DEFAULT_PID){   /* this tab's profile was deleted */
+    PID=DEFAULT_PID; profGone=true; hideRest(); stopHold(); pickMode=null;
+    if(h!=="#/") location.hash="#/"; else render(); return;
+  }
+  if(h==="#/"||h==="#/profiles") render();
+});
+try{ profiles().forEach(p=>finishedSessions(p.id)); }catch(e){}   // one-time on load: stamp exercise ids into sessions saved before ids existed
 render();
 if(SYNC_ENABLED) syncInit();
 
